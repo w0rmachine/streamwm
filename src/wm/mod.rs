@@ -57,24 +57,13 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
             .iter()
             .map(|output| output.proxy.clone())
             .collect();
-        // Resolved per window before the mutable loop: a window whose tag has
-        // no owner left (its output was removed) lost fullscreen state.
-        let targets: Vec<(Option<usize>, bool)> = state
+        // Resolved per window before the mutable loop.
+        let targets: Vec<Option<usize>> = state
             .windows
             .iter()
-            .map(|w| (state.window_output(w), state.tag_owner(w.tag).is_none()))
+            .map(|w| state.window_output(w))
             .collect();
-        let outputs_empty = state.outputs.is_empty();
-        for (w, (target, untagged)) in state.windows.iter_mut().zip(targets) {
-            if w.fullscreen_applied && untagged && !outputs_empty {
-                // The fullscreen output was removed: river has already exited
-                // fullscreen (see river_window_v1.fullscreen), so drop our flag
-                // or the next fullscreen toggle would be swallowed.
-                w.fullscreen = false;
-                w.fullscreen_applied = false;
-                w.proxy.inform_not_fullscreen();
-            }
-
+        for (w, target) in state.windows.iter_mut().zip(targets) {
             if !w.caps_set {
                 // Advertise the capabilities CSD apps check before drawing their
                 // header-bar buttons. Maximize requests are still ignored (a
@@ -335,6 +324,25 @@ pub fn on_render_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_ends_when_its_output_is_removed() {
+        use crate::test_util::{add_window, app, null_proxy, state_with_outputs};
+        for outputs in [1, 2] {
+            let mut state = state_with_outputs(outputs);
+            let id = add_window(&mut state, outputs - 1);
+            let w = state.find_window_mut(id).unwrap();
+            w.fullscreen = true;
+            w.fullscreen_applied = true;
+            state.remove_output(outputs - 1);
+
+            let mut data = app(state);
+            on_manage_start(&mut data, &null_proxy());
+            let state = data.state.borrow();
+            let w = state.find_window(id).unwrap();
+            assert!(!w.fullscreen && !w.fullscreen_applied, "{outputs} outputs");
+        }
+    }
 
     #[test]
     fn clamp_to_hints_respects_min_max_and_zero_preference() {

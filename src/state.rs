@@ -406,6 +406,14 @@ impl State {
         if idx >= self.outputs.len() {
             return;
         }
+        // river exits fullscreen for windows on a removed output. Drop our flag
+        // too; the next manage pass sees it differ from `fullscreen_applied`
+        // and informs the window. Must run while the tags still name `idx`.
+        for tag in 0..self.tags.len() {
+            if self.tag_owner(tag) == Some(idx) {
+                self.clear_fullscreen_on_tag(tag);
+            }
+        }
         let removed = self.outputs.remove(idx);
         if let Some(layer) = &removed.layer {
             layer.destroy();
