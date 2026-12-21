@@ -22,7 +22,7 @@ decorations.
   resize with `Mod`+right-button.
 - **Minimized windows** give up their tile and focus; `Mod+j`/`Mod+k` (or the
   socket's `focus_window`) brings them back.
-- **Lid-switch / clamshell** handling via logind's `LidClosed` signal (D-Bus) and DRM topology polling, switching kanshi
+- **Lid-switch / clamshell** handling via logind's `LidClosed` signal (D-Bus) and kernel display hotplug events, switching kanshi
   profiles on open/close and recovering the internal panel after undocking.
 - **Status/control** over a JSON Unix socket
   (`$XDG_RUNTIME_DIR/streamwm-<display>.sock`), exposing focused output,
@@ -43,7 +43,7 @@ decorations.
 - `src/wm/layout.rs` — tiling layout; `src/wm/spawn.rs` — command spawning.
 - `src/bindings.rs` — keybindings and actions.
 - `src/status.rs` — the JSON socket server.
-- `src/lid.rs` — lid/output topology polling and recovery.
+- `src/lid.rs` — lid/output topology tracking and recovery.
 
 Detailed river/Wayland sequence notes live in
 [`docs/wayland-compatibility.md`](docs/wayland-compatibility.md).

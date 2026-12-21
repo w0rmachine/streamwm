@@ -76,7 +76,7 @@ River enforces a strict protocol state split:
 ### Lid-Switch & Display Topology Monitoring (`src/lid.rs`)
 - Lid state sourced from logind's `org.freedesktop.login1.Manager.LidClosed` property over D-Bus (event-driven, via `zbus`), replacing the former `/proc/acpi` poll.
 - Holds logind's `handle-lid-switch` inhibitor for the session lifetime.
-- DRM connector topology still read from `/sys/class/drm`.
+- DRM connector topology read from `/sys/class/drm` on kernel hotplug events, with a slow fallback check.
 - Automatically switches `kanshi` display output profiles on lid open/close, dock connection, or laptop undocking.
 - Includes debounced DRM connector recovery (`wlr-randr --output <internal> --on --preferred`) to recover laptop screens after dock unplugging.
 

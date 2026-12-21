@@ -13,9 +13,11 @@
 //! logind owns lid state, not display profiles.
 
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,9 +25,15 @@ use zbus::blocking::{Connection, Proxy};
 
 use crate::config::Lid;
 
-/// Poll interval for the DRM topology file. Lid *state* is event-driven via
-/// logind; only output topology (which logind does not report) is polled.
+/// Topology check interval while something is going on: for
+/// [`SETTLE_TIME`] after an event, while a retry is pending, and always when
+/// kernel events are unavailable.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long to keep checking quickly after an event. Connector state in sysfs
+/// can change shortly after the event announcing it, when river reprobes.
+const SETTLE_TIME: Duration = Duration::from_secs(5);
+/// Topology check interval otherwise, in case an event was missed.
+const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay after the lid opens before switching kanshi. The panel reports
 /// "open" before its DRM connector comes back up, so switching immediately
 /// makes kanshi apply the profile while the panel is still "disconnected"
@@ -43,12 +51,14 @@ const RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// sufficient even though sysfs already reports the panel as connected.
 const UNDOCKED_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(5)];
 
-/// Lid state delivered from the logind listener thread to the
+/// Event delivered from the logind and kernel listener threads to the
 /// topology/profile thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LidEvent {
     /// Logind reports the lid is now closed (`true`) or open (`false`).
     Closed(bool),
+    /// The kernel reports a change to a display connector.
+    Topology,
 }
 
 const LOGIND_DEST: &str = "org.freedesktop.login1";
@@ -62,6 +72,21 @@ pub fn spawn(config: Lid) {
     }
 
     let (lid_tx, lid_rx) = mpsc::channel::<LidEvent>();
+    let topology_tx = lid_tx.clone();
+    let has_uevents = Arc::new(AtomicBool::new(false));
+    let has_uevents_thread = has_uevents.clone();
+    // Held by the reaction loop: with every listener gone a disconnected
+    // channel would return at once and turn its wait into a busy loop.
+    let keepalive = lid_tx.clone();
+
+    thread::spawn(move || {
+        if let Err(e) = uevent_listener(&topology_tx, &has_uevents_thread) {
+            log::warn!("no kernel display events ({e}); polling connectors instead");
+        }
+        has_uevents_thread.store(false, Ordering::Relaxed);
+        // Wake the loop so it notices the change of interval.
+        let _ = topology_tx.send(LidEvent::Topology);
+    });
 
     thread::spawn(move || {
         if let Err(e) = logind_listener(lid_tx) {
@@ -69,7 +94,58 @@ pub fn spawn(config: Lid) {
         }
     });
 
-    thread::spawn(move || run(&config, lid_rx));
+    thread::spawn(move || {
+        let _keepalive = keepalive;
+        run(&config, lid_rx, &has_uevents)
+    });
+}
+
+/// Forward kernel DRM events (connector hotplug) to `tx` until an error.
+/// `active` is set once events are being received.
+fn uevent_listener(tx: &mpsc::Sender<LidEvent>, active: &AtomicBool) -> nix::Result<()> {
+    use nix::errno::Errno;
+    use nix::sys::socket::{
+        bind, recv, socket, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
+    };
+    let fd = socket(
+        AddressFamily::Netlink,
+        SockType::Datagram,
+        SockFlag::SOCK_CLOEXEC,
+        SockProtocol::NetlinkKObjectUEvent,
+    )?;
+    // Multicast group 1 carries the kernel's own events.
+    bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 1))?;
+    active.store(true, Ordering::Relaxed);
+
+    let mut buf = [0u8; 8192];
+    loop {
+        let relevant = match recv(fd.as_raw_fd(), &mut buf, MsgFlags::empty()) {
+            Ok(n) => is_drm_uevent(&buf[..n]),
+            // Events were dropped; one of them may have been ours.
+            Err(Errno::ENOBUFS) => true,
+            Err(Errno::EINTR) => false,
+            Err(e) => return Err(e),
+        };
+        if relevant && tx.send(LidEvent::Topology).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether a uevent (NUL-separated `KEY=value` fields) is about DRM.
+fn is_drm_uevent(message: &[u8]) -> bool {
+    message
+        .split(|byte| *byte == 0)
+        .any(|field| field == b"SUBSYSTEM=drm")
+}
+
+/// How long the reaction loop may wait for an event.
+fn wait_time(has_uevents: bool, retry_pending: bool, since_event: Duration) -> Duration {
+    if has_uevents && !retry_pending && since_event >= SETTLE_TIME {
+        IDLE_INTERVAL
+    } else {
+        POLL_INTERVAL
+    }
 }
 
 /// Connect to logind, hold the `handle-lid-switch` inhibitor for the lifetime
@@ -124,10 +200,10 @@ fn inhibit_lid_switch(proxy: &Proxy<'_>) -> Option<zbus::zvariant::OwnedFd> {
     }
 }
 
-/// Topology/profile reaction loop. Reads DRM topology on an interval and
-/// consumes lid-state events from logind.
-fn run(config: &Lid, lid_rx: mpsc::Receiver<LidEvent>) {
-    log::info!("lid listener: using logind lid state, polling DRM topology");
+/// Topology/profile reaction loop. Re-reads DRM topology and lid state on every
+/// event, and on a slow interval otherwise.
+fn run(config: &Lid, lid_rx: mpsc::Receiver<LidEvent>, has_uevents: &AtomicBool) {
+    log::info!("lid listener: using logind lid state and kernel DRM events");
 
     let mut prev_lid_closed: Option<bool> = None;
     let mut prev_topology: Option<DisplayTopology> = None;
@@ -135,9 +211,13 @@ fn run(config: &Lid, lid_rx: mpsc::Receiver<LidEvent>) {
     // Set only while a recovery keeps failing, so a healthy session stops
     // re-applying its output configuration.
     let mut recovery_retry: Option<Instant> = None;
+    let mut last_event = Instant::now();
+    // The event that ended the last wait.
+    let mut woken_by: Option<LidEvent> = None;
 
     loop {
-        let closed = match latest_lid_event(lid_rx.try_iter()) {
+        let events = woken_by.take().into_iter().chain(lid_rx.try_iter());
+        let closed = match latest_lid_event(events) {
             Some(ev) => ev,
             None => prev_lid_closed.unwrap_or(false),
         };
@@ -209,15 +289,26 @@ fn run(config: &Lid, lid_rx: mpsc::Receiver<LidEvent>) {
         prev_lid_closed = Some(closed);
         prev_topology = Some(topology);
 
-        thread::sleep(POLL_INTERVAL);
+        let retry_pending = undocked_retry.is_some() || recovery_retry.is_some();
+        let wait = wait_time(
+            has_uevents.load(Ordering::Relaxed),
+            retry_pending,
+            last_event.elapsed(),
+        );
+        woken_by = lid_rx.recv_timeout(wait).ok();
+        if woken_by.is_some() {
+            last_event = Instant::now();
+        }
     }
 }
 
 /// Consume all pending lid events and return the final `Closed` state.
-fn latest_lid_event(events: mpsc::TryIter<'_, LidEvent>) -> Option<bool> {
+fn latest_lid_event(events: impl Iterator<Item = LidEvent>) -> Option<bool> {
     let mut closed = None;
-    for LidEvent::Closed(c) in events {
-        closed = Some(c);
+    for event in events {
+        if let LidEvent::Closed(c) = event {
+            closed = Some(c);
+        }
     }
     closed
 }
@@ -458,10 +549,29 @@ mod tests {
     }
 
     #[test]
+    fn only_drm_uevents_are_relevant() {
+        assert!(is_drm_uevent(
+            b"change@/devices/x/drm/card1\0ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0"
+        ));
+        assert!(!is_drm_uevent(b"add@/x\0SUBSYSTEM=drm_dp_aux_dev\0"));
+        assert!(!is_drm_uevent(b""));
+    }
+
+    #[test]
+    fn waits_long_only_when_idle_and_events_work() {
+        let idle = SETTLE_TIME;
+        assert_eq!(wait_time(true, false, idle), IDLE_INTERVAL);
+        assert_eq!(wait_time(false, false, idle), POLL_INTERVAL);
+        assert_eq!(wait_time(true, true, idle), POLL_INTERVAL);
+        assert_eq!(wait_time(true, false, Duration::ZERO), POLL_INTERVAL);
+    }
+
+    #[test]
     fn latest_lid_event_returns_last_closed_state() {
         let (tx, rx) = mpsc::channel();
         tx.send(LidEvent::Closed(true)).unwrap();
         tx.send(LidEvent::Closed(false)).unwrap();
+        tx.send(LidEvent::Topology).unwrap();
         assert_eq!(latest_lid_event(rx.try_iter()), Some(false));
     }
 }
