@@ -66,6 +66,9 @@ struct Subscriber {
 #[derive(Default)]
 pub struct Subscribers {
     next_id: u64,
+    /// Last snapshot streamed; `None` after a client joins, since that client
+    /// may have been given a different one.
+    last: Option<String>,
     clients: Vec<Subscriber>,
 }
 
@@ -75,6 +78,7 @@ impl Subscribers {
     fn register(&mut self) -> (u64, Arc<Mutex<Option<String>>>, mpsc::Receiver<()>) {
         let id = self.next_id;
         self.next_id += 1;
+        self.last = None;
         let latest = Arc::new(Mutex::new(None));
         let (wake, rx) = mpsc::sync_channel::<()>(SUBSCRIBER_QUEUE_DEPTH);
         self.clients.push(Subscriber {
@@ -88,6 +92,14 @@ impl Subscribers {
     /// Remove a subscriber that has disconnected.
     pub(crate) fn unregister(&mut self, id: u64) {
         self.clients.retain(|c| c.id != id);
+    }
+
+    /// Publish `json` unless it is what subscribers were last sent.
+    fn publish_if_changed(&mut self, json: String) {
+        if self.last.as_ref() != Some(&json) {
+            self.publish(&json);
+            self.last = Some(json);
+        }
     }
 
     /// Publish a snapshot to every subscriber.
@@ -627,7 +639,7 @@ pub fn refresh_snapshot(data: &crate::connection::AppData) {
     };
     if let Some(json) = json {
         if let Ok(mut subs) = subscribers.lock() {
-            subs.publish(&json);
+            subs.publish_if_changed(json);
         }
     }
 }
@@ -727,6 +739,21 @@ mod tests {
 
         subs.unregister(id);
         assert!(subs.clients.is_empty());
+    }
+
+    #[test]
+    fn unchanged_snapshot_is_sent_once_until_a_client_joins() {
+        let mut subs = Subscribers::default();
+        let (_a, latest, _wa) = subs.register();
+        let mut sent = |subs: &mut Subscribers, json: &str| {
+            subs.publish_if_changed(json.into());
+            latest.lock().unwrap().take().is_some()
+        };
+        assert!(sent(&mut subs, "1"));
+        assert!(!sent(&mut subs, "1"));
+        assert!(sent(&mut subs, "2"));
+        let _b = subs.register();
+        assert!(sent(&mut subs, "2"));
     }
 
     #[test]
