@@ -17,6 +17,9 @@ use crate::connection::AppData;
 use crate::protocols::layer_shell::river_layer_shell_output_v1::{
     Event as LayerOutputEvent, RiverLayerShellOutputV1,
 };
+use crate::protocols::layer_shell::river_layer_shell_seat_v1::{
+    Event as LayerSeatEvent, RiverLayerShellSeatV1,
+};
 use crate::protocols::wm::river_output_v1::{Event as OutputEvent, RiverOutputV1};
 use crate::protocols::wm::river_seat_v1::{Event as SeatEvent, RiverSeatV1};
 use crate::protocols::wm::river_window_v1::{Event as WindowEvent, RiverWindowV1};
@@ -364,6 +367,32 @@ impl Dispatch<RiverLayerShellOutputV1, ()> for AppData {
     }
 }
 
+/// Track whether a layer surface has keyboard focus, so the manage pass does
+/// not take it away (see [`crate::state::Seat::take_focus_request`]).
+impl Dispatch<RiverLayerShellSeatV1, ()> for AppData {
+    fn event(
+        data: &mut Self,
+        layer_seat: &RiverLayerShellSeatV1,
+        event: LayerSeatEvent,
+        _ud: &(),
+        _conn: &WlConnection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let oid = layer_seat.id();
+        let mut state = data.state.borrow_mut();
+        if let Some(seat) = state
+            .seats
+            .iter_mut()
+            .find(|s| s.layer.as_ref().is_some_and(|layer| layer.id() == oid))
+        {
+            seat.layer_focused = match event {
+                LayerSeatEvent::FocusExclusive | LayerSeatEvent::FocusNonExclusive => true,
+                LayerSeatEvent::FocusNone => false,
+            };
+        }
+    }
+}
+
 /// Dispatch implementation for input seat events (pointer entry, move, button clicks).
 impl Dispatch<RiverSeatV1, ()> for AppData {
     fn event(
@@ -475,6 +504,11 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                 // sequence after this event, so no extra request.
                 if let Some(wid) = state.find_window_by_proxy(&window) {
                     focus_window_on_output(&mut state, wid);
+                    // Clicking the already focused window takes the keyboard
+                    // back from a layer surface.
+                    if let Some(seat) = state.seats.iter_mut().find(|s| s.proxy.id() == sid) {
+                        seat.layer_focused = false;
+                    }
                 }
             }
             SeatEvent::PointerPosition { x, y } => {

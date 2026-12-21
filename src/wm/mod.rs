@@ -117,14 +117,17 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
 
     // Route keyboard focus to the focused window of the focused output.
     {
-        let state = data.state.borrow();
-        let focused_proxy = state.active_output().and_then(|o| {
-            state.outputs[o]
-                .focused_window
-                .and_then(|fid| state.find_window(fid))
-                .map(|w| w.proxy.clone())
-        });
-        for seat in state.seats.iter() {
+        let mut state = data.state.borrow_mut();
+        let focused = state
+            .active_output()
+            .and_then(|o| state.outputs[o].focused_window)
+            .and_then(|fid| state.find_window(fid))
+            .map(|w| (w.id, w.proxy.clone()));
+        let (focused_id, focused_proxy) = focused.unzip();
+        for seat in state.seats.iter_mut() {
+            if !seat.take_focus_request(focused_id) {
+                continue;
+            }
             if let Some(ref proxy) = focused_proxy {
                 seat.proxy.focus_window(proxy);
             } else {

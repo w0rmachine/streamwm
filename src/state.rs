@@ -193,6 +193,11 @@ pub struct Seat {
     /// Layer-shell seat state (created once via get_seat).
     pub layer:
         Option<crate::protocols::layer_shell::river_layer_shell_seat_v1::RiverLayerShellSeatV1>,
+    /// A layer surface (launcher, bar popup) holds or was offered keyboard
+    /// focus, per the last `river_layer_shell_seat_v1` event.
+    pub layer_focused: bool,
+    /// Window focus last requested on this seat (`Some(None)` = cleared).
+    pub requested_focus: Option<Option<u32>>,
     /// `wl_pointer` of the seat's `wl_seat`: river shows the cursor the WM
     /// sets here whenever no client has pointer focus (during pointer ops).
     pub pointer: Option<wayland_client::protocol::wl_pointer::WlPointer>,
@@ -211,9 +216,24 @@ impl Seat {
             pointer_y: 0,
             pointer_window: None,
             layer: None,
+            layer_focused: false,
+            requested_focus: None,
             pointer: None,
             cursor_shape: None,
         }
+    }
+
+    /// Whether this manage pass should request keyboard focus for `target`.
+    ///
+    /// Any focus request takes the keyboard away from a layer surface with
+    /// non-exclusive focus, so while one has it only a change of target (the
+    /// user picked another window) counts.
+    pub fn take_focus_request(&mut self, target: Option<u32>) -> bool {
+        if self.layer_focused && self.requested_focus == Some(target) {
+            return false;
+        }
+        self.requested_focus = Some(target);
+        true
     }
 
     /// Show `shape` (e.g. move, resize) as the WM's cursor, falling back to
@@ -1126,6 +1146,27 @@ mod tests {
         assert_eq!(state.outputs[0].focused_window, None);
         assert!(state.cycle_focus(0, true));
         assert_eq!(state.outputs[0].focused_window, Some(a));
+    }
+
+    #[test]
+    fn layer_surface_keeps_focus_until_the_target_changes() {
+        let mut seat = Seat::new(null_proxy());
+        assert!(seat.take_focus_request(Some(1)));
+        assert!(seat.take_focus_request(Some(1)), "repeats are harmless");
+
+        seat.layer_focused = true;
+        assert!(
+            !seat.take_focus_request(Some(1)),
+            "popup keeps the keyboard"
+        );
+        assert!(
+            seat.take_focus_request(Some(2)),
+            "another window was picked"
+        );
+        assert!(!seat.take_focus_request(Some(2)));
+
+        seat.layer_focused = false;
+        assert!(seat.take_focus_request(Some(2)), "focus returns on close");
     }
 
     #[test]

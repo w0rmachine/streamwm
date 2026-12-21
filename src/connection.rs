@@ -408,7 +408,6 @@ delegate_noop!(AppData: ignore WlPointer);
 delegate_noop!(AppData: ignore WpCursorShapeManagerV1);
 delegate_noop!(AppData: ignore WpCursorShapeDeviceV1);
 delegate_noop!(AppData: ignore crate::protocols::layer_shell::river_layer_shell_v1::RiverLayerShellV1);
-delegate_noop!(AppData: ignore crate::protocols::layer_shell::river_layer_shell_seat_v1::RiverLayerShellSeatV1);
 
 #[cfg(test)]
 mod tests {
