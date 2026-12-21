@@ -48,6 +48,8 @@ pub struct Window {
     pub tag: usize,
     /// Streamwm id of this window's parent/transient (dialog), if any.
     pub parent: Option<u32>,
+    /// Window focused on the output when this one was created and took focus.
+    pub focus_before: Option<u32>,
     /// Client application ID (e.g. `"alacritty"`, `"firefox"`).
     pub app_id: Option<String>,
     /// Current window title text.
@@ -102,6 +104,7 @@ impl Window {
             proxy,
             tag,
             parent: None,
+            focus_before: None,
             app_id: None,
             title: None,
             floating: false,
@@ -729,6 +732,36 @@ impl State {
         self.mark_dirty();
     }
 
+    /// Move a new dialog to its parent's tag, if that is on screen. It started
+    /// on the focused output's tag but is placed over its parent, which may be
+    /// on another output. Windows already shown stay where they are.
+    pub fn join_parent_tag(&mut self, id: u32) {
+        let Some(w) = self.find_window(id).filter(|w| w.width == 0) else {
+            return;
+        };
+        let (old_tag, focus_before) = (w.tag, w.focus_before);
+        let Some(parent) = w.parent.and_then(|pid| self.find_window(pid)) else {
+            return;
+        };
+        let tag = parent.tag;
+        if tag == old_tag || !self.window_is_visible(parent) {
+            return;
+        }
+        // Return the focus the dialog took when it was created.
+        let old_output = self.tag_owner(old_tag);
+        if let Some(o) = old_output.and_then(|o| self.outputs.get_mut(o)) {
+            if o.focused_window == Some(id) {
+                o.focused_window = focus_before;
+            }
+        }
+        if let Some(w) = self.find_window_mut(id) {
+            w.tag = tag;
+        }
+        if let Some(output) = self.tag_owner(tag) {
+            self.focus_window(output, id);
+        }
+    }
+
     /// Float `id` because of a rule, letting it pick its size: the manage pass
     /// proposes none, and [`State::settle_auto_float`] places the answer.
     pub fn auto_float(&mut self, id: u32) {
@@ -1320,6 +1353,43 @@ mod tests {
             state.settle_auto_float(id);
             assert_eq!(state.find_window(id).unwrap().float_w, expected.2);
         }
+    }
+
+    #[test]
+    fn dialog_joins_its_parent_on_the_other_output() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        let parent = add_window(&mut state, 1);
+        let w = state.find_window_mut(parent).unwrap();
+        w.floating = true;
+        (w.float_x, w.float_y, w.float_w, w.float_h) = (1200, 100, 500, 400);
+        add_window(&mut state, 0);
+        let working = add_window(&mut state, 0);
+
+        // Created on output 0, which has focus, by a window on output 1.
+        let dialog = add_window(&mut state, 0);
+        state.outputs[0].focused_window = Some(dialog);
+        let w = state.find_window_mut(dialog).unwrap();
+        w.parent = Some(parent);
+        w.focus_before = Some(working);
+        state.join_parent_tag(dialog);
+        state.auto_float(dialog);
+
+        let w = state.find_window(dialog).unwrap();
+        assert_eq!(w.tag, 1);
+        assert!(w.float_x >= 1200 && w.float_x + w.float_w as i32 <= 1700);
+        assert_eq!(state.outputs[0].focused_window, Some(working));
+        assert_eq!(state.outputs[1].focused_window, Some(dialog));
+
+        // With the parent off screen the dialog stays where the user is.
+        state.focus_tag(1, 5);
+        let late = add_window(&mut state, 0);
+        state.find_window_mut(late).unwrap().parent = Some(parent);
+        state.join_parent_tag(late);
+        state.auto_float(late);
+        let w = state.find_window(late).unwrap();
+        assert_eq!(w.tag, 0);
+        assert!(w.float_x < 1000);
     }
 
     #[test]

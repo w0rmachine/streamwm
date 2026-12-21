@@ -148,6 +148,7 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 }
                 let parent = parent.and_then(|pid| state.find_window(pid));
                 if parent.is_some_and(|p| p.floating) {
+                    state.join_parent_tag(id);
                     state.auto_float(id);
                 }
             }

@@ -312,7 +312,9 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                 let output = state.active_output().unwrap_or(0);
                 let tag = state.outputs.get(output).map(|o| o.active_tag).unwrap_or(0);
                 log::info!("window created output={output} tag={}", tag + 1);
-                state.windows.push(Window::new(id, tag));
+                let mut window = Window::new(id, tag);
+                window.focus_before = state.outputs.get(output).and_then(|o| o.focused_window);
+                state.windows.push(window);
                 if let Some(window) = state.windows.last() {
                     let wid = window.id;
                     if let Some(out) = state.outputs.get_mut(output) {
