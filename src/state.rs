@@ -546,33 +546,27 @@ impl State {
         match owner {
             None => {
                 self.tags[tag].output = Some(output_idx);
-                self.activate_tag(output_idx, tag);
+                self.switch_active_tag(output_idx, tag);
             }
             Some(owner) if owner == output_idx => {
-                self.activate_tag(output_idx, tag);
+                self.switch_active_tag(output_idx, tag);
             }
             Some(owner) => {
                 self.focused_output = Some(owner);
-                self.activate_tag(owner, tag);
+                self.switch_active_tag(owner, tag);
             }
         }
         self.mark_dirty();
     }
 
-    /// Make `tag` the active tag of `output_idx`. The tag left behind keeps
-    /// its output even when empty: dropping it leaves the output tagless, and
-    /// `normalize_outputs` then gives it the lowest free tag index instead.
-    fn activate_tag(&mut self, output_idx: usize, tag: usize) {
-        let old = self.outputs[output_idx].active_tag;
-        self.outputs[output_idx].active_tag = tag;
-        self.clear_fullscreen_on_tag(old);
-        self.refocus_output(output_idx);
-    }
-
     /// Make `tag` the active tag of `output_idx`, clearing fullscreen on any
     /// windows left on the previously active tag (river keeps a fullscreen
     /// window drawn over everything, which would merge two tags' windows).
-    /// Used by pointer-driven focus, which bypasses [`activate_tag`].
+    /// Re-activating the tag already shown leaves its fullscreen window alone.
+    ///
+    /// The tag left behind keeps its output even when empty: dropping it leaves
+    /// the output tagless, and `normalize_outputs` then gives it the lowest free
+    /// tag index instead.
     pub fn switch_active_tag(&mut self, output_idx: usize, tag: usize) {
         if output_idx >= self.outputs.len() {
             return;
@@ -874,6 +868,21 @@ mod tests {
         // A tag owned by another output moves focus there instead.
         state.focus_tag(0, 5);
         assert_eq!(state.focused_output, Some(1));
+    }
+
+    #[test]
+    fn refocusing_the_shown_tag_keeps_fullscreen() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        let id = add_window(&mut state, 0);
+        state.find_window_mut(id).unwrap().fullscreen = true;
+
+        state.focus_tag(0, 0);
+        state.focus_tag(1, 0); // from the other output
+        assert!(state.find_window(id).unwrap().fullscreen);
+
+        state.focus_tag(0, 4);
+        assert!(!state.find_window(id).unwrap().fullscreen);
     }
 
     #[test]
