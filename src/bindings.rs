@@ -57,6 +57,25 @@ fn parse_keysym(name: &str) -> Option<u32> {
     })
 }
 
+/// Canonical name of the configured main modifier: `super`, `alt` or `ctrl`.
+///
+/// Anything unrecognised is `super`. It must never resolve to no modifier:
+/// the default bindings would then grab plain keys (`q` closes a window).
+fn main_modifier(config_modifier: &str) -> &'static str {
+    let name = config_modifier.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| name.contains(n));
+    if has(&["super", "mod4", "logo"]) {
+        "super"
+    } else if has(&["alt", "mod1"]) {
+        "alt"
+    } else if has(&["ctrl", "control"]) {
+        "ctrl"
+    } else {
+        log::warn!("unknown modifier `{config_modifier}`, using super");
+        "super"
+    }
+}
+
 /// Parse a comma-separated modifier list into river's Modifiers bitflags.
 fn parse_modifiers(s: &str, config_modifier: &str) -> Modifiers {
     let mut m = Modifiers::empty();
@@ -77,25 +96,24 @@ fn parse_modifiers(s: &str, config_modifier: &str) -> Modifiers {
     }
     if m.is_empty() {
         // Apply the config default modifier.
-        if config_modifier.contains("super") || config_modifier.contains("mod4") {
-            m |= Modifiers::Mod4;
-        } else if config_modifier.contains("alt") || config_modifier.contains("mod1") {
-            m |= Modifiers::Mod1;
-        } else if config_modifier.contains("ctrl") {
-            m |= Modifiers::Ctrl;
-        }
+        m = match main_modifier(config_modifier) {
+            "alt" => Modifiers::Mod1,
+            "ctrl" => Modifiers::Ctrl,
+            _ => Modifiers::Mod4,
+        };
     }
     m
 }
 
 /// Build the list of (keysym, modifiers, action) bindings.
 pub fn default_bindings(config: &crate::config::Config) -> Vec<(String, String, String)> {
-    let modified_shift = format!("{}+shift", config.modifier);
+    let modifier = main_modifier(&config.modifier);
+    let modified_shift = format!("{modifier}+shift");
     let mut binds: Vec<(String, String, String)> = vec![
         ("Return".into(), "".into(), "spawn_terminal".into()),
         ("d".into(), "".into(), "spawn_launcher".into()),
         ("q".into(), "".into(), "close".into()),
-        ("E".into(), config.modifier.clone(), "quit".into()),
+        ("E".into(), modifier.into(), "quit".into()),
         ("f".into(), "".into(), "fullscreen".into()),
         ("v".into(), "".into(), "fullscreen".into()),
         ("v".into(), modified_shift.clone(), "float".into()),
@@ -134,7 +152,7 @@ pub fn default_bindings(config: &crate::config::Config) -> Vec<(String, String, 
 /// Bind all configured bindings for a seat.
 pub fn bind_for_seat(data: &mut AppData, xkb: &RiverXkbBindingsV1, seat: &RiverSeatV1) {
     let qh = data.qh.clone().expect("qh not set");
-    let modifier = data.config.modifier.clone();
+    let modifier = main_modifier(&data.config.modifier);
     let binds = default_bindings(&data.config);
 
     for (keysym, mods, action) in binds {
@@ -144,7 +162,7 @@ pub fn bind_for_seat(data: &mut AppData, xkb: &RiverXkbBindingsV1, seat: &RiverS
             log::warn!("unknown keysym `{keysym}`, skipping `{action}`");
             continue;
         };
-        let m = parse_modifiers(&mods, &modifier);
+        let m = parse_modifiers(&mods, modifier);
         let binding = xkb.get_xkb_binding(seat, ks, m, &qh, ());
         data.bindings.push((binding, action, seat.id()));
     }
@@ -813,6 +831,26 @@ mod tests {
         assert!(parse_modifiers("", "super").contains(Modifiers::Mod4));
         assert!(parse_modifiers("", "alt").contains(Modifiers::Mod1));
         assert!(parse_modifiers("", "ctrl").contains(Modifiers::Ctrl));
+    }
+
+    #[test]
+    fn main_modifier_never_resolves_to_plain_keys() {
+        assert_eq!(parse_modifiers("", "Super"), Modifiers::Mod4);
+        assert_eq!(parse_modifiers("", "control"), Modifiers::Ctrl);
+        assert_eq!(parse_modifiers("", "ALT"), Modifiers::Mod1);
+        assert_eq!(parse_modifiers("", "tpyo"), Modifiers::Mod4);
+
+        // Shifted defaults must keep the main modifier too.
+        let config = Config {
+            modifier: "tpyo".into(),
+            ..Config::default()
+        };
+        for (_, mods, action) in default_bindings(&config) {
+            if !is_resize_binding(&action) {
+                let m = parse_modifiers(&mods, &config.modifier);
+                assert!(m.contains(Modifiers::Mod4), "{action} bound to {mods:?}");
+            }
+        }
     }
 
     #[test]
