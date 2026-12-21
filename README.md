@@ -18,7 +18,7 @@ decorations.
   actions.
 - **Resize mode** (`Mod+r`): adjust the master/stack split with the arrow keys
   (`←`/`→`, or `h`/`l`), `Escape` to leave.
-- **Floating windows** (toggle with `Mod+v`): drag with `Mod`+left-button,
+- **Floating windows** (toggle with `Mod+Shift+v`): drag with `Mod`+left-button,
   resize with `Mod`+right-button.
 - **Minimized windows** give up their tile and focus; `Mod+j`/`Mod+k` (or the
   socket's `focus_window`) brings them back.
