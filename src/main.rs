@@ -31,6 +31,8 @@ mod lid;
 mod protocols;
 mod state;
 mod status;
+#[cfg(test)]
+mod test_util;
 mod wm;
 
 /// Internal flag passed to the worker child process by the supervisor.

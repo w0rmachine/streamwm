@@ -475,7 +475,7 @@ fn start_pointer_op(
     // Find the floating window under the pointer and the seat whose pointer is
     // over it. The op must run on that seat: a different seat (e.g. a second
     // pointer) would drive it, so the pressing seat could never end it.
-    let (wid, seat, px, py) = {
+    let (wid, seat) = {
         let state = data.state.borrow();
         let Some((seat, wid)) = state
             .seats
@@ -485,7 +485,7 @@ fn start_pointer_op(
         else {
             return;
         };
-        (wid, seat.proxy.clone(), seat.pointer_x, seat.pointer_y)
+        (wid, seat.proxy.clone())
     };
 
     let (fx, fy, fw, fh) = {
@@ -514,8 +514,6 @@ fn start_pointer_op(
     data.pending_op = Some(PointerOp {
         window: wid,
         kind,
-        start_x: px,
-        start_y: py,
         start_float_x: fx,
         start_float_y: fy,
         start_w: fw,
@@ -564,20 +562,11 @@ pub fn start_interactive_op(
         }
     }
 
-    // Anchor the op at the seat's current pointer position and the window's
-    // float geometry.
-    let (px, py, fx, fy, fw, fh) = {
+    // Anchor the op at the window's float geometry.
+    let (fx, fy, fw, fh) = {
         let state = data.state.borrow();
-        let seat_pos = state
-            .seats
-            .iter()
-            .find(|s| s.proxy.id() == seat.id())
-            .map(|s| (s.pointer_x, s.pointer_y))
-            .unwrap_or((0, 0));
         match state.find_window(wid) {
-            Some(w) => (
-                seat_pos.0, seat_pos.1, w.float_x, w.float_y, w.float_w, w.float_h,
-            ),
+            Some(w) => (w.float_x, w.float_y, w.float_w, w.float_h),
             None => return,
         }
     };
@@ -585,8 +574,6 @@ pub fn start_interactive_op(
     data.pending_op = Some(PointerOp {
         window: wid,
         kind,
-        start_x: px,
-        start_y: py,
         start_float_x: fx,
         start_float_y: fy,
         start_w: fw,
@@ -599,16 +586,15 @@ pub fn start_interactive_op(
     }
 }
 
-/// Apply a cumulative pointer delta to the active operation.
+/// Apply a pointer delta to the active operation. `dx`/`dy` are the total
+/// motion since the op started (`river_seat_v1.op_delta`), not a position.
 pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
     let Some(op) = data.pointer_op.as_ref() else {
         return;
     };
-    let (window, kind, sx, sy, sfx, sfy, sw, sh, edges) = (
+    let (window, kind, sfx, sfy, sw, sh, edges) = (
         op.window,
         op.kind,
-        op.start_x,
-        op.start_y,
         op.start_float_x,
         op.start_float_y,
         op.start_w,
@@ -622,12 +608,10 @@ pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
     };
     match kind {
         OpKind::Move => {
-            w.float_x = sfx + (dx - sx);
-            w.float_y = sfy + (dy - sy);
+            w.float_x = sfx + dx;
+            w.float_y = sfy + dy;
         }
         OpKind::Resize => {
-            let edx = dx - sx;
-            let edy = dy - sy;
             // Grow/shrink in the direction of the dragged edge; dragging a
             // top/left edge also moves the window origin so the opposite
             // edge stays fixed.
@@ -636,16 +620,16 @@ pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
             let mut nw = sw as i32;
             let mut nh = sh as i32;
             if edges.contains(Edges::Left) {
-                nx += edx;
-                nw -= edx;
+                nx += dx;
+                nw -= dx;
             } else {
-                nw += edx;
+                nw += dx;
             }
             if edges.contains(Edges::Top) {
-                ny += edy;
-                nh -= edy;
+                ny += dy;
+                nh -= dy;
             } else {
-                nh += edy;
+                nh += dy;
             }
             w.float_x = nx;
             w.float_y = ny;
@@ -896,6 +880,47 @@ mod tests {
         assert_eq!(
             cursor_shape(OpKind::Resize, E::Left | E::Right | E::Top),
             Shape::EwResize
+        );
+    }
+
+    /// Drag a floating 400x300 window at (300, 200) by `delta`.
+    fn drag(kind: OpKind, edges: Edges, delta: (i32, i32)) -> (i32, i32, u32, u32) {
+        use crate::test_util::{add_window, app, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let id = add_window(&mut state, 0);
+        state.find_window_mut(id).unwrap().floating = true;
+        let mut data = app(state);
+        data.pointer_op = Some(PointerOp {
+            window: id,
+            kind,
+            start_float_x: 300,
+            start_float_y: 200,
+            start_w: 400,
+            start_h: 300,
+            edges,
+            seat: null_proxy(),
+        });
+        apply_pointer_delta(&mut data, delta.0, delta.1);
+        let state = data.state.borrow();
+        let w = state.find_window(id).unwrap();
+        (w.float_x, w.float_y, w.float_w, w.float_h)
+    }
+
+    #[test]
+    fn op_delta_is_relative_to_the_op_start() {
+        // The pointer's start position used to be subtracted from the delta,
+        // so the window jumped up and left by the pointer coordinates.
+        assert_eq!(
+            drag(OpKind::Move, Edges::empty(), (1, -2)),
+            (301, 198, 400, 300)
+        );
+        assert_eq!(
+            drag(OpKind::Resize, Edges::Right | Edges::Bottom, (10, 20)),
+            (300, 200, 410, 320)
+        );
+        assert_eq!(
+            drag(OpKind::Resize, Edges::Left | Edges::Top, (10, 20)),
+            (310, 220, 390, 280)
         );
     }
 
