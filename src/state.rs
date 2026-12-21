@@ -62,6 +62,9 @@ pub struct Window {
     pub float_w: u32,
     /// Floating height (logical pixels).
     pub float_h: u32,
+    /// The window was floated by a rule and has yet to pick its own size;
+    /// `float_w`/`float_h` are a placeholder until it does.
+    pub float_auto: bool,
     /// Last reported content width from `RiverWindowV1.dimensions`.
     pub width: u32,
     /// Last reported content height from `RiverWindowV1.dimensions`.
@@ -106,6 +109,7 @@ impl Window {
             float_y: 0,
             float_w: 400,
             float_h: 300,
+            float_auto: false,
             width: 0,
             height: 0,
             min_width: 0,
@@ -725,6 +729,74 @@ impl State {
         self.mark_dirty();
     }
 
+    /// Float `id` because of a rule, letting it pick its size: the manage pass
+    /// proposes none, and [`State::settle_auto_float`] places the answer.
+    pub fn auto_float(&mut self, id: u32) {
+        let Some(w) = self.find_window_mut(id).filter(|w| !w.floating) else {
+            return;
+        };
+        w.floating = true;
+        w.float_auto = true;
+        let placeholder = (w.float_w, w.float_h);
+        self.place_float(id, placeholder);
+    }
+
+    /// Place an auto-floated window at the size it reported. A fullscreen size
+    /// is river's choice, not the window's, so that one is not used.
+    pub fn settle_auto_float(&mut self, id: u32) {
+        let Some(w) = self
+            .find_window_mut(id)
+            .filter(|w| w.float_auto && !w.fullscreen)
+        else {
+            return;
+        };
+        w.float_auto = false;
+        let picked = (w.width, w.height);
+        self.place_float(id, picked);
+        // `dimensions` only starts a render pass. If the size had to be
+        // reduced, a manage pass is needed to propose the smaller one.
+        if self
+            .find_window(id)
+            .is_some_and(|w| (w.float_w, w.float_h) != picked)
+        {
+            self.mark_dirty();
+        }
+    }
+
+    /// Give `id` the floating size `req`, centred over its floating parent or
+    /// else in its output's panel-free area.
+    fn place_float(&mut self, id: u32, req: (u32, u32)) {
+        let Some(w) = self.find_window(id) else {
+            return;
+        };
+        let Some(area) = self
+            .window_output(w)
+            .and_then(|o| self.outputs.get(o))
+            .map(output_area)
+        else {
+            return;
+        };
+        let hints = (w.min_width, w.min_height, w.max_width, w.max_height);
+        let parent = w
+            .parent
+            .and_then(|pid| self.find_window(pid))
+            .filter(|p| p.floating && p.tag == w.tag)
+            .map(|p| (p.float_x, p.float_y, p.float_w, p.float_h));
+        let (x, y, width, height) = parent.unwrap_or(area);
+        // Over a parent, stay small enough to leave it visible. On the output,
+        // only shrink windows that fill it (some prompts and portals ask for
+        // an output-sized surface).
+        let (fw, fh) = if parent.is_none() && req.0 < area.2 && req.1 < area.3 {
+            req
+        } else {
+            fit_beside_parent((width, height), req, hints)
+        };
+        let (fx, fy) = place_over_parent(fw, fh, x, y, width, height, area);
+        if let Some(w) = self.find_window_mut(id) {
+            (w.float_x, w.float_y, w.float_w, w.float_h) = (fx, fy, fw, fh);
+        }
+    }
+
     /// Put `id` above the other floating windows, with its dialogs above it.
     pub fn raise(&mut self, id: u32) {
         self.raise_above(id, self.raise_seq);
@@ -1220,6 +1292,34 @@ mod tests {
         // A parent loop must not hang.
         state.find_window_mut(parent).unwrap().parent = Some(dialog);
         state.raise(parent);
+    }
+
+    #[test]
+    fn auto_floated_window_keeps_the_size_it_picks() {
+        use crate::test_util::{add_window, state_with_outputs};
+        // (picked size, resulting x, y, w, h) on a 1000x600 output.
+        for (picked, expected) in [
+            ((700, 200), (150, 200, 700, 200)),
+            // Output-sized surfaces are still shrunk, in a further manage pass.
+            ((1000, 600), (200, 120, 600, 360)),
+        ] {
+            let mut state = state_with_outputs(1);
+            let id = add_window(&mut state, 0);
+            state.auto_float(id);
+            let w = state.find_window_mut(id).unwrap();
+            assert!(w.floating && w.float_auto);
+            (w.width, w.height) = picked;
+            state.settle_auto_float(id);
+
+            let w = state.find_window(id).unwrap();
+            assert_eq!((w.float_x, w.float_y, w.float_w, w.float_h), expected);
+            assert_eq!(state.pending_apply, picked != (w.float_w, w.float_h));
+
+            // Later sizes come from proposals and must not move the window.
+            state.find_window_mut(id).unwrap().width = 50;
+            state.settle_auto_float(id);
+            assert_eq!(state.find_window(id).unwrap().float_w, expected.2);
+        }
     }
 
     #[test]

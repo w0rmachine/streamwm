@@ -333,12 +333,14 @@ fn run_action(data: &mut AppData, action: &str) {
                             w.float_h = g.height;
                         }
                         w.floating = true;
+                        w.float_auto = false;
                     }
                     s.raise(fid);
                 } else {
                     let mut s = data.state.borrow_mut();
                     if let Some(w) = s.find_window_mut(fid) {
                         w.floating = false;
+                        w.float_auto = false;
                     }
                 }
             }
@@ -549,6 +551,7 @@ pub fn start_interactive_op(
                     w.float_h = g.height;
                 }
                 w.floating = true;
+                w.float_auto = false;
             }
         }
     }

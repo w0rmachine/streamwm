@@ -100,49 +100,15 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 log::info!("window app_id id={id} app_id={app_id:?}");
                 // Auto-float windows whose app id is in the configured
                 // "never tile" list (password forms, calculator, Google
-                // Meet call window, ...). Seed a centered floating position on
-                // the window's output so it doesn't appear at the global
-                // origin (output 0).
+                // Meet call window, ...).
                 let should_float = app_id
                     .as_deref()
                     .is_some_and(|a| data.config.is_floating_app(a));
-                let area = if should_float {
-                    state
-                        .find_window(id)
-                        .and_then(|w| state.window_output(w))
-                        .and_then(|o| state.outputs.get(o))
-                        .map(crate::state::output_area)
-                } else {
-                    None
-                };
                 if let Some(w) = state.find_window_mut(id) {
-                    if should_float && !w.floating {
-                        w.floating = true;
-                        // Fit inside the panel-free area: some floating apps
-                        // (password prompts, portals) request an output-sized
-                        // surface, which would then be clamped to the corner.
-                        if let Some((ax, ay, aw, ah)) = area {
-                            let (fw, fh) = crate::state::fit_beside_parent(
-                                (aw, ah),
-                                (w.float_w, w.float_h),
-                                (w.min_width, w.min_height, w.max_width, w.max_height),
-                            );
-                            w.float_w = fw;
-                            w.float_h = fh;
-                            let (x, y) = crate::state::place_over_parent(
-                                fw,
-                                fh,
-                                ax,
-                                ay,
-                                aw,
-                                ah,
-                                (ax, ay, aw, ah),
-                            );
-                            w.float_x = x;
-                            w.float_y = y;
-                        }
-                    }
                     w.app_id = app_id;
+                }
+                if should_float {
+                    state.auto_float(id);
                 }
             }
             WindowEvent::Title { title } => {
@@ -155,6 +121,7 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                     w.width = width as u32;
                     w.height = height as u32;
                 }
+                state.settle_auto_float(id);
             }
             WindowEvent::DimensionsHint {
                 min_width,
@@ -172,51 +139,16 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 }
             }
             WindowEvent::Parent { parent } => {
-                if let Some(w) = state.find_window_mut(id) {
-                    w.parent = None;
-                }
                 // A transient (dialog/file picker) set a parent. Record it and
                 // float the child over the parent if the parent is floating, so
                 // dialogs stay grouped with their owner instead of tiling flat.
-                let parent_geom = parent.as_ref().and_then(|p| {
-                    let pid = p.id();
-                    state.windows.iter().find(|w| w.proxy.id() == pid).map(|w| {
-                        let area = state
-                            .window_output(w)
-                            .and_then(|o| state.outputs.get(o))
-                            .map(crate::state::output_area)
-                            .unwrap_or((w.float_x, w.float_y, w.float_w, w.float_h));
-                        (
-                            w.id, w.floating, w.float_x, w.float_y, w.float_w, w.float_h, area,
-                        )
-                    })
-                });
-                if let Some((pid, floating, px, py, pw, ph, area)) = parent_geom {
-                    let child = state
-                        .find_window(id)
-                        .map(|w| (w.min_width, w.min_height, w.max_width, w.max_height))
-                        .unwrap_or_default();
-                    let Some(w) = state.find_window_mut(id) else {
-                        return;
-                    };
-                    let (min_w, min_h, max_w, max_h) = child;
-                    w.parent = Some(pid);
-                    if floating && !w.floating {
-                        // Overlay the dialog on its floating parent, sized so
-                        // the parent stays visible around it (GPS-size dialogs
-                        // and portals otherwise cover it completely).
-                        let (fw, fh) = crate::state::fit_beside_parent(
-                            (pw, ph),
-                            (w.float_w, w.float_h),
-                            (min_w, min_h, max_w, max_h),
-                        );
-                        w.floating = true;
-                        w.float_w = fw;
-                        w.float_h = fh;
-                        let (x, y) = crate::state::place_over_parent(fw, fh, px, py, pw, ph, area);
-                        w.float_x = x;
-                        w.float_y = y;
-                    }
+                let parent = parent.and_then(|p| state.find_window_by_proxy(&p));
+                if let Some(w) = state.find_window_mut(id) {
+                    w.parent = parent;
+                }
+                let parent = parent.and_then(|pid| state.find_window(pid));
+                if parent.is_some_and(|p| p.floating) {
+                    state.auto_float(id);
                 }
             }
             WindowEvent::FullscreenRequested { .. } => {

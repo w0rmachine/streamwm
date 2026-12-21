@@ -178,6 +178,13 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
         // Propose dimensions for floating windows (their float_w/float_h, set
         // by interactive resize).
         for window in state.windows.iter_mut().filter(|w| w.floating) {
+            if window.float_auto {
+                // Zero lets the window pick; its answer is the next
+                // `dimensions` event.
+                window.proxy.propose_dimensions(0, 0);
+                proposed += 1;
+                continue;
+            }
             if window.float_w > 0 && window.float_h > 0 {
                 let (w, h) = clamp_to_hints(
                     window.float_w,
