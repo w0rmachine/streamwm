@@ -90,6 +90,8 @@ pub struct Window {
     pub caps_set: bool,
     /// Last `set_tiled` state sent (Some(true) = tiled, Some(false) = not).
     pub tiled_applied: Option<bool>,
+    /// Last visibility sent (`None` = never, which river treats as shown).
+    pub shown: Option<bool>,
     /// Last border configuration sent to River: (focused, width, r, g, b).
     pub border_applied: Option<(bool, u32, u8, u8, u8)>,
     /// River render node proxy created via `get_node`.
@@ -126,9 +128,25 @@ impl Window {
             ssd_applied: None,
             caps_set: false,
             tiled_applied: None,
+            shown: None,
             border_applied: None,
             node: None,
         }
+    }
+}
+
+impl Window {
+    /// Show or hide the window, unless river already has it that way.
+    pub fn set_shown(&mut self, shown: bool) {
+        if self.shown == Some(shown) {
+            return;
+        }
+        if shown {
+            self.proxy.show();
+        } else {
+            self.proxy.hide();
+        }
+        self.shown = Some(shown);
     }
 }
 
@@ -304,6 +322,8 @@ pub struct State {
     pub focused_output: Option<usize>,
     /// Last [`Window::raised`] stamp handed out.
     pub raise_seq: u64,
+    /// Bottom-to-top window order last sent to river.
+    pub stacking: Vec<u32>,
     /// Tag shown on the last output when it was removed, shown again on the
     /// next output to appear.
     pub restore_tag: Option<usize>,
@@ -327,6 +347,7 @@ impl State {
                 .collect(),
             focused_output: None,
             raise_seq: 0,
+            stacking: Vec::new(),
             restore_tag: None,
             default_master_fraction,
             resize_mode: false,
@@ -677,6 +698,14 @@ impl State {
                 node.destroy();
             }
         }
+    }
+
+    /// Record `order` (bottom to top) as the stacking, returning whether river
+    /// has to be told. Restacking every frame makes it redraw for nothing.
+    pub fn update_stacking(&mut self, order: Vec<u32>) -> bool {
+        let changed = self.stacking != order;
+        self.stacking = order;
+        changed
     }
 
     /// Move the focused window of an output to a global tag. Unassigned tags

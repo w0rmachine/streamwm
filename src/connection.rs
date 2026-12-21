@@ -58,6 +58,9 @@ pub struct AppData {
         String,
         wayland_client::backend::ObjectId,
     )>,
+    /// Resize mode the enabled bindings were last set up for (`None` = a seat
+    /// added bindings that are not enabled yet).
+    pub bindings_applied: Option<bool>,
     /// Track whether `river_layer_shell_v1.set_default` has been invoked.
     pub layer_default_set: bool,
     /// List of window IDs queued for protocol close requests in the next manage sequence.
@@ -126,6 +129,7 @@ impl AppData {
             qh: None,
             registry: None,
             bindings: Vec::new(),
+            bindings_applied: None,
             layer_default_set: false,
             pending_close: Vec::new(),
             subscribers: None,

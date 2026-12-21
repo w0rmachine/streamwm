@@ -171,6 +171,7 @@ pub fn bind_for_seat(data: &mut AppData, xkb: &RiverXkbBindingsV1, seat: &RiverS
     let qh = data.qh.clone().expect("qh not set");
     let modifier = main_modifier(&data.config.modifier);
     let binds = default_bindings(&data.config);
+    data.bindings_applied = None;
 
     for (keysym, mods, action) in binds {
         // A typo'd or unsupported keysym must cost only that one binding,
@@ -195,6 +196,7 @@ pub fn bind_pointer_for_seat(data: &mut AppData, seat: &RiverSeatV1) {
     let modifier = data.config.modifier.clone();
     let m = parse_modifiers("", &modifier);
 
+    data.bindings_applied = None;
     let b_move = seat.get_pointer_binding(BTN_LEFT, m, &qh, ());
     let b_resize = seat.get_pointer_binding(BTN_RIGHT, m, &qh, ());
     data.pointer_bindings

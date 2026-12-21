@@ -217,12 +217,23 @@ pub fn render_all_run(state: &mut State, config: &Config, focused: Option<u32>) 
         | crate::protocols::wm::river_window_v1::Edges::Left
         | crate::protocols::wm::river_window_v1::Edges::Right;
 
-    for (wid, placement) in placements(state, config) {
+    let placements = placements(state, config);
+    // Only windows with a node can be stacked. A window whose node was dropped
+    // left the order in that render, so its new node counts as a change.
+    let order = placements
+        .iter()
+        .filter(|(_, placement)| *placement != Placement::Hidden)
+        .map(|(id, _)| *id)
+        .filter(|id| state.find_window(*id).is_some_and(|w| w.node.is_some()))
+        .collect();
+    let restack = state.update_stacking(order);
+
+    for (wid, placement) in placements {
         let Some(window) = state.find_window_mut(wid) else {
             continue;
         };
         if placement == Placement::Hidden {
-            window.proxy.hide();
+            window.set_shown(false);
             continue;
         }
 
@@ -232,7 +243,9 @@ pub fn render_all_run(state: &mut State, config: &Config, focused: Option<u32>) 
                 Placement::At(g) => node.set_position(g.x, g.y),
                 Placement::Hidden => unreachable!(),
             }
-            node.place_top();
+            if restack {
+                node.place_top();
+            }
         }
 
         let is_focused = focused == Some(wid);
@@ -249,7 +262,7 @@ pub fn render_all_run(state: &mut State, config: &Config, focused: Option<u32>) 
                 .set_borders(edges, config.border_width as i32, r32, g32, b32, a);
             window.border_applied = Some(border_state);
         }
-        window.proxy.show();
+        window.set_shown(true);
     }
 }
 
@@ -430,6 +443,17 @@ mod tests {
                     .collect();
                 assert_eq!(order, expected);
             }
+        }
+
+        #[test]
+        fn restacks_only_when_the_order_changes() {
+            let mut state = state();
+            assert!(state.update_stacking(vec![1, 2]));
+            assert!(!state.update_stacking(vec![1, 2]));
+            assert!(state.update_stacking(vec![2, 1]));
+            // Gone for one render, then back: its node is new.
+            assert!(state.update_stacking(vec![2]));
+            assert!(state.update_stacking(vec![2, 1]));
         }
 
         #[test]

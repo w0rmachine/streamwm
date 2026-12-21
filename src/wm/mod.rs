@@ -32,11 +32,11 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
     }
 
     // Newly created windows are shown by default in the river protocol. Keep
-    // every window hidden until the render sequence shows the final visible set.
+    // them hidden until the render sequence shows the final visible set.
     {
-        let state = data.state.borrow();
-        for window in state.windows.iter() {
-            window.proxy.hide();
+        let mut state = data.state.borrow_mut();
+        for window in state.windows.iter_mut().filter(|w| w.shown.is_none()) {
+            window.set_shown(false);
         }
     }
 
@@ -231,7 +231,10 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
     // are only enabled while resize mode is active; otherwise they would
     // swallow those plain keys everywhere.
     let resize_mode = data.state.borrow().resize_mode;
-    for (binding, action, _) in &data.bindings {
+    // Sent only when the mode changes or a seat added bindings.
+    let update_bindings = data.bindings_applied != Some(resize_mode);
+    data.bindings_applied = Some(resize_mode);
+    for (binding, action, _) in data.bindings.iter().filter(|_| update_bindings) {
         if crate::bindings::is_resize_binding(action) {
             if resize_mode {
                 binding.enable();
@@ -242,7 +245,7 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
             binding.enable();
         }
     }
-    for (binding, _, _) in &data.pointer_bindings {
+    for (binding, _, _) in data.pointer_bindings.iter().filter(|_| update_bindings) {
         binding.enable();
     }
 
@@ -368,6 +371,28 @@ mod tests {
         let stack = add_window(&mut state, 1);
         state.focus_window(1, stack);
         assert!(point(&state).0 > 1550, "in the stack, not on the master");
+    }
+
+    #[test]
+    fn render_state_is_tracked_across_passes() {
+        use crate::test_util::{add_window, app, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let a = add_window(&mut state, 0);
+        let mut data = app(state);
+        let shown = |data: &AppData| data.state.borrow().find_window(a).unwrap().shown;
+
+        on_manage_start(&mut data, &null_proxy());
+        assert_eq!(shown(&data), Some(false), "hidden until the first render");
+        assert_eq!(data.bindings_applied, Some(false));
+        on_render_start(&mut data, &null_proxy());
+        assert_eq!(shown(&data), Some(true));
+        on_manage_start(&mut data, &null_proxy());
+        assert_eq!(shown(&data), Some(true), "a later pass does not hide it");
+
+        data.state.borrow_mut().focus_tag(0, 1);
+        on_manage_start(&mut data, &null_proxy());
+        on_render_start(&mut data, &null_proxy());
+        assert_eq!(shown(&data), Some(false));
     }
 
     #[test]
