@@ -272,6 +272,9 @@ pub struct State {
     pub tags: Vec<Tag>,
     /// The output index that currently has seat focus.
     pub focused_output: Option<usize>,
+    /// Tag shown on the last output when it was removed, shown again on the
+    /// next output to appear.
+    pub restore_tag: Option<usize>,
     /// Default master fraction applied to newly created tags.
     pub default_master_fraction: f64,
     /// Whether the WM is in resize mode (arrow keys resize the layout).
@@ -291,6 +294,7 @@ impl State {
                 .map(|_| Tag::unassigned(default_master_fraction))
                 .collect(),
             focused_output: None,
+            restore_tag: None,
             default_master_fraction,
             resize_mode: false,
             pending_apply: false,
@@ -386,12 +390,25 @@ impl State {
             .unwrap_or(false)
     }
 
-    /// Assign the first unassigned tag to an output (used on output creation).
+    /// Give a new output its first tag: normally the first unassigned one.
+    ///
+    /// When no output owns any tag (startup, or every output went away for a
+    /// moment) the output adopts all tags holding windows and shows the tag
+    /// that was last on screen, so no window is left on an ownerless tag.
     pub fn assign_initial_tag(&mut self, output_idx: usize) {
         if self.tags.iter().any(|t| t.output == Some(output_idx)) {
             return;
         }
-        let tag = self.tags.iter().position(|t| t.output.is_none());
+        let tag = if self.tags.iter().all(|t| t.output.is_none()) {
+            let occupied: Vec<usize> = self.windows.iter().map(|w| w.tag).collect();
+            for &tag in &occupied {
+                self.tags[tag].output = Some(output_idx);
+            }
+            let shown = self.restore_tag.take();
+            shown.or(occupied.into_iter().min()).or(Some(0))
+        } else {
+            self.tags.iter().position(|t| t.output.is_none())
+        };
         if let Some(tag) = tag {
             self.tags[tag].output = Some(output_idx);
             if let Some(o) = self.outputs.get_mut(output_idx) {
@@ -423,6 +440,9 @@ impl State {
         }
         removed.proxy.destroy();
         let remaining = self.outputs.len();
+        if remaining == 0 {
+            self.restore_tag = Some(removed.active_tag);
+        }
         let mut owners: Vec<Option<usize>> = self.tags.iter().map(|t| t.output).collect();
         remap_tag_owners(&mut owners, idx, remaining);
         for (tag, owner) in self.tags.iter_mut().zip(owners) {
@@ -985,6 +1005,26 @@ mod tests {
         state.send_focused_to_tag(0, 3);
         let w = state.find_window(id).unwrap();
         assert!(!w.fullscreen && w.fullscreen_applied, "exit is sent");
+    }
+
+    #[test]
+    fn windows_come_back_after_every_output_vanished() {
+        use crate::test_util::{add_window, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        state.focus_tag(0, 5);
+        state.focus_tag(0, 3);
+        let shown = add_window(&mut state, 3);
+        add_window(&mut state, 5);
+        state.remove_output(0);
+
+        for i in 0..2 {
+            state.outputs.push(Output::new(null_proxy()));
+            state.assign_initial_tag(i);
+        }
+        assert!(state.window_is_visible(state.find_window(shown).unwrap()));
+        assert_eq!(state.tag_owner(5), Some(0));
+        assert_eq!(state.outputs[1].active_tag, 0, "second gets a free tag");
+        assert_eq!(state.tag_owner(0), Some(1));
     }
 
     #[test]
