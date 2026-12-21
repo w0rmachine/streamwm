@@ -266,7 +266,7 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
 
 /// Clamp proposed dimensions to the app's preferred min/max (`dimensions_hint`
 /// values), treating 0 as "no preference".
-fn clamp_to_hints(
+pub(crate) fn clamp_to_hints(
     width: u32,
     height: u32,
     min_width: u32,

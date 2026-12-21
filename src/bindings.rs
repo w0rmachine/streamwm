@@ -586,6 +586,9 @@ pub fn start_interactive_op(
     }
 }
 
+/// Smallest side an interactive resize can give a floating window.
+const MIN_FLOAT_SIZE: i32 = 50;
+
 /// Apply a pointer delta to the active operation. `dx`/`dy` are the total
 /// motion since the op started (`river_seat_v1.op_delta`), not a position.
 pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
@@ -615,26 +618,38 @@ pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
             // Grow/shrink in the direction of the dragged edge; dragging a
             // top/left edge also moves the window origin so the opposite
             // edge stays fixed.
-            let mut nx = sfx;
-            let mut ny = sfy;
             let mut nw = sw as i32;
             let mut nh = sh as i32;
             if edges.contains(Edges::Left) {
-                nx += dx;
                 nw -= dx;
             } else {
                 nw += dx;
             }
             if edges.contains(Edges::Top) {
-                ny += dy;
                 nh -= dy;
             } else {
                 nh += dy;
             }
-            w.float_x = nx;
-            w.float_y = ny;
-            w.float_w = nw.max(50) as u32;
-            w.float_h = nh.max(50) as u32;
+            // Limit the size first and derive the origin from the result:
+            // otherwise the window slides once it stops shrinking.
+            let (nw, nh) = crate::wm::clamp_to_hints(
+                nw.max(MIN_FLOAT_SIZE) as u32,
+                nh.max(MIN_FLOAT_SIZE) as u32,
+                w.min_width,
+                w.min_height,
+                w.max_width,
+                w.max_height,
+            );
+            w.float_x = sfx;
+            w.float_y = sfy;
+            if edges.contains(Edges::Left) {
+                w.float_x += sw as i32 - nw as i32;
+            }
+            if edges.contains(Edges::Top) {
+                w.float_y += sh as i32 - nh as i32;
+            }
+            w.float_w = nw;
+            w.float_h = nh;
         }
     }
 }
@@ -922,6 +937,14 @@ mod tests {
             drag(OpKind::Resize, Edges::Left | Edges::Top, (10, 20)),
             (310, 220, 390, 280)
         );
+    }
+
+    #[test]
+    fn resizing_past_the_minimum_keeps_the_opposite_edge() {
+        // The window starts at (300, 200) 400x300: right edge 700, bottom 500.
+        let (x, y, w, h) = drag(OpKind::Resize, Edges::Left | Edges::Top, (600, 600));
+        assert_eq!((w, h), (50, 50));
+        assert_eq!((x + w as i32, y + h as i32), (700, 500));
     }
 
     #[test]
