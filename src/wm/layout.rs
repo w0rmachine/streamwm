@@ -40,13 +40,18 @@ pub fn geometry_of(state: &State, config: &Config, id: u32) -> Option<Geometry> 
         .map(|(_, g)| g)
 }
 
-/// Visible (non-floating) windows for an output, in master+stack order.
+/// Visible (non-floating, non-minimized) windows for an output, in master+stack order.
 fn visible_windows(state: &State, output_idx: usize) -> Vec<u32> {
     let active = state.outputs[output_idx].active_tag;
     state
         .windows
         .iter()
-        .filter(|w| state.tag_owner(w.tag) == Some(output_idx) && w.tag == active && !w.floating)
+        .filter(|w| {
+            state.tag_owner(w.tag) == Some(output_idx)
+                && w.tag == active
+                && !w.floating
+                && !w.minimized
+        })
         .map(|w| w.id)
         .collect()
 }
@@ -375,6 +380,17 @@ mod tests {
                     ),
                 ]
             );
+        }
+
+        #[test]
+        fn minimized_window_leaves_no_hole_in_the_layout() {
+            let mut state = state();
+            let config = Config::default();
+            let (a, b) = (window(&mut state, 0), window(&mut state, 0));
+            state.find_window_mut(a).unwrap().minimized = true;
+            let tiles = compute_all(&state, &config);
+            assert_eq!(tiles.len(), 1);
+            assert_eq!((tiles[0].0, tiles[0].1.width), (b, 1000 - 2 * config.gap));
         }
 
         #[test]

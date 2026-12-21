@@ -254,24 +254,7 @@ fn run_action(data: &mut AppData, action: &str) {
         "focus_next" | "focus_prev" => {
             let mut s = data.state.borrow_mut();
             if let Some(o) = s.active_output() {
-                let active = s.outputs[o].active_tag;
-                let ids: Vec<u32> = s
-                    .windows
-                    .iter()
-                    .filter(|w| s.tag_owner(w.tag) == Some(o) && w.tag == active)
-                    .map(|w| w.id)
-                    .collect();
-                if !ids.is_empty() {
-                    let cur = s.outputs[o].focused_window;
-                    let idx = cur
-                        .and_then(|f| ids.iter().position(|i| *i == f))
-                        .unwrap_or(0);
-                    let next = if name == "focus_next" {
-                        (idx + 1) % ids.len()
-                    } else {
-                        (idx + ids.len() - 1) % ids.len()
-                    };
-                    s.outputs[o].focused_window = Some(ids[next]);
+                if s.cycle_focus(o, name == "focus_next") {
                     needs_manage = true;
                 }
             }

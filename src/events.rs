@@ -251,10 +251,12 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 // Ignored for the same reason: no tiling "maximize" state.
             }
             WindowEvent::MinimizeRequested => {
-                // Hide the window until it is interacted with again; streamwm
-                // has no minimize state, so hidden + tag focus is the analog.
+                // Hide the window until focus_next/focus_prev or the socket's
+                // `focus_window` reaches it. River would keep a fullscreen
+                // window over the output, so leave fullscreen as well.
                 if let Some(w) = state.find_window_mut(id) {
                     w.minimized = true;
+                    w.fullscreen = false;
                     needs_manage = true;
                 }
             }
@@ -469,14 +471,9 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
             }
             SeatEvent::WindowInteraction { window } => {
                 // A pointer button press / touch on a window: focus it,
-                // regardless of focus-follows-mouse, and restore it if it was
-                // minimized (river sends this even for a hidden window, e.g.
-                // from a taskbar, so this is the only way back). River starts a
-                // manage sequence after this event, so no extra request.
+                // regardless of focus-follows-mouse. River starts a manage
+                // sequence after this event, so no extra request.
                 if let Some(wid) = state.find_window_by_proxy(&window) {
-                    if let Some(w) = state.find_window_mut(wid) {
-                        w.minimized = false;
-                    }
                     focus_window_on_output(&mut state, wid);
                 }
             }
@@ -557,18 +554,19 @@ fn focus_window_on_output(state: &mut State, wid: u32) -> bool {
     let Some(w) = state.find_window(wid) else {
         return false;
     };
-    let tag = w.tag;
+    let (tag, minimized) = (w.tag, w.minimized);
     let Some(output) = state.tag_owner(tag).filter(|o| *o < state.outputs.len()) else {
         return false;
     };
-    if state.focused_output == Some(output)
+    if !minimized
+        && state.focused_output == Some(output)
         && state.outputs[output].active_tag == tag
         && state.outputs[output].focused_window == Some(wid)
     {
         return false;
     }
     state.focused_output = Some(output);
-    state.outputs[output].focused_window = Some(wid);
+    state.focus_window(output, wid);
     state.switch_active_tag(output, tag);
     true
 }

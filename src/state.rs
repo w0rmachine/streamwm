@@ -699,7 +699,46 @@ impl State {
         self.mark_dirty();
     }
 
-    /// Recompute the focused window for an output.
+    /// Focus `id` on `output_idx`, restoring it if it was minimized.
+    pub fn focus_window(&mut self, output_idx: usize, id: u32) {
+        if let Some(w) = self.find_window_mut(id) {
+            w.minimized = false;
+        }
+        if let Some(o) = self.outputs.get_mut(output_idx) {
+            o.focused_window = Some(id);
+        }
+    }
+
+    /// Focus the next (or previous) window on the active tag of `output_idx`.
+    /// Minimized windows take part and are restored: this is the keyboard way
+    /// to get them back. Returns whether there was a window to focus.
+    pub fn cycle_focus(&mut self, output_idx: usize, forward: bool) -> bool {
+        let Some(output) = self.outputs.get(output_idx) else {
+            return false;
+        };
+        let (active, current) = (output.active_tag, output.focused_window);
+        let ids: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active)
+            .map(|w| w.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let n = ids.len();
+        let next = match current.and_then(|f| ids.iter().position(|i| *i == f)) {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        self.focus_window(output_idx, ids[next]);
+        true
+    }
+
+    /// Recompute the focused window for an output. Minimized windows are not
+    /// eligible: keys would go to a window that is not on screen.
     pub fn refocus_output(&mut self, output_idx: usize) {
         let active = self.outputs[output_idx].active_tag;
         let focused = self.outputs[output_idx].focused_window;
@@ -707,7 +746,7 @@ impl State {
         // output.
         let keep = focused
             .and_then(|fid| self.find_window(fid))
-            .map(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active)
+            .map(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active && !w.minimized)
             .unwrap_or(false);
 
         let new_focused = if keep {
@@ -716,7 +755,9 @@ impl State {
             // Pick the first window on the active tag of this output.
             self.windows
                 .iter()
-                .find(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active)
+                .find(|w| {
+                    self.tag_owner(w.tag) == Some(output_idx) && w.tag == active && !w.minimized
+                })
                 .map(|w| w.id)
         };
 
@@ -1060,6 +1101,31 @@ mod tests {
         assert_eq!(state.tag_owner(6), Some(1));
         assert_eq!(state.outputs[0].active_tag, 8);
         assert_eq!(state.tag_owner(7), Some(0));
+    }
+
+    #[test]
+    fn minimized_window_loses_focus_and_comes_back_by_cycling() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let a = add_window(&mut state, 0);
+        let b = add_window(&mut state, 0);
+        state.focus_window(0, a);
+        state.find_window_mut(a).unwrap().minimized = true;
+        state.refocus_output(0);
+        assert_eq!(state.outputs[0].focused_window, Some(b));
+
+        assert!(state.cycle_focus(0, true));
+        assert_eq!(state.outputs[0].focused_window, Some(a));
+        assert!(!state.find_window(a).unwrap().minimized);
+
+        // Also when nothing visible is left to cycle from.
+        for w in &mut state.windows {
+            w.minimized = true;
+        }
+        state.refocus_output(0);
+        assert_eq!(state.outputs[0].focused_window, None);
+        assert!(state.cycle_focus(0, true));
+        assert_eq!(state.outputs[0].focused_window, Some(a));
     }
 
     #[test]

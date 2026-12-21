@@ -570,7 +570,7 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
                 if let Some(output) = s.tag_owner(tag).filter(|o| *o < s.outputs.len()) {
                     s.focused_output = Some(output);
                     s.switch_active_tag(output, tag);
-                    s.outputs[output].focused_window = Some(wid);
+                    s.focus_window(output, wid);
                 }
             }
         }
@@ -863,6 +863,16 @@ mod tests {
 
         apply_command(&mut data, Command::FocusWindow("foot".into(), None));
         assert_eq!(state.borrow().outputs[0].focused_window, Some(first));
+    }
+
+    #[test]
+    fn focus_window_restores_a_minimized_window() {
+        let (state, mut data) = app();
+        let mut w = window("foot", "hidden");
+        w.minimized = true;
+        state.borrow_mut().windows.push(w);
+        apply_command(&mut data, Command::FocusWindow("foot".into(), None));
+        assert!(!state.borrow().windows[0].minimized);
     }
 
     #[test]
