@@ -105,6 +105,18 @@ fn parse_modifiers(s: &str, config_modifier: &str) -> Modifiers {
     m
 }
 
+/// The physical key combination of a binding, for comparing two of them.
+/// An uppercase letter is typed with shift: `E` equals `shift+e`.
+fn key_combo(keysym: &str, mods: &str, config_modifier: &str) -> Option<(u32, Modifiers)> {
+    let mut key = parse_keysym(keysym)?;
+    let mut mods = parse_modifiers(mods, config_modifier);
+    if (b'A' as u32..=b'Z' as u32).contains(&key) {
+        key += 32;
+        mods |= Modifiers::Shift;
+    }
+    Some((key, mods))
+}
+
 /// Build the list of (keysym, modifiers, action) bindings.
 pub fn default_bindings(config: &crate::config::Config) -> Vec<(String, String, String)> {
     let modifier = main_modifier(&config.modifier);
@@ -144,6 +156,11 @@ pub fn default_bindings(config: &crate::config::Config) -> Vec<(String, String, 
             }
             _ => b.action.clone(),
         };
+        // A configured binding replaces whatever uses the same keys. River
+        // may otherwise trigger both.
+        if let Some(combo) = key_combo(&b.keysym, &b.modifiers, modifier) {
+            binds.retain(|(key, mods, _)| key_combo(key, mods, modifier) != Some(combo));
+        }
         binds.push((b.keysym.clone(), b.modifiers.clone(), action));
     }
     binds
@@ -734,6 +751,25 @@ mod tests {
         assert!(!default_bindings(&config)
             .iter()
             .any(|(_, _, action)| action == "focus_tag:3:9"));
+    }
+
+    #[test]
+    fn configured_binding_replaces_the_default_on_the_same_keys() {
+        let mut config = Config::default();
+        for (keysym, modifiers) in [("q", "super"), ("e", "shift+super")] {
+            config.bindings.push(Binding {
+                keysym: keysym.into(),
+                modifiers: modifiers.into(),
+                action: "spawn".into(),
+                arg: Some("foot".into()),
+            });
+        }
+        let binds = default_bindings(&config);
+        let has = |action: &str| binds.iter().any(|(_, _, a)| a == action);
+        assert!(!has("close"), "super+q");
+        assert!(!has("quit"), "super+shift+e is the default E binding");
+        assert!(has("focus_next"), "others are untouched");
+        assert_eq!(binds.iter().filter(|b| b.2 == "spawn:foot").count(), 2);
     }
 
     #[test]
