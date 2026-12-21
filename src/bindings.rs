@@ -57,6 +57,25 @@ fn parse_keysym(name: &str) -> Option<u32> {
     })
 }
 
+/// Canonical name of the configured main modifier: `super`, `alt` or `ctrl`.
+///
+/// Anything unrecognised is `super`. It must never resolve to no modifier:
+/// the default bindings would then grab plain keys (`q` closes a window).
+fn main_modifier(config_modifier: &str) -> &'static str {
+    let name = config_modifier.to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| name.contains(n));
+    if has(&["super", "mod4", "logo"]) {
+        "super"
+    } else if has(&["alt", "mod1"]) {
+        "alt"
+    } else if has(&["ctrl", "control"]) {
+        "ctrl"
+    } else {
+        log::warn!("unknown modifier `{config_modifier}`, using super");
+        "super"
+    }
+}
+
 /// Parse a comma-separated modifier list into river's Modifiers bitflags.
 fn parse_modifiers(s: &str, config_modifier: &str) -> Modifiers {
     let mut m = Modifiers::empty();
@@ -77,25 +96,24 @@ fn parse_modifiers(s: &str, config_modifier: &str) -> Modifiers {
     }
     if m.is_empty() {
         // Apply the config default modifier.
-        if config_modifier.contains("super") || config_modifier.contains("mod4") {
-            m |= Modifiers::Mod4;
-        } else if config_modifier.contains("alt") || config_modifier.contains("mod1") {
-            m |= Modifiers::Mod1;
-        } else if config_modifier.contains("ctrl") {
-            m |= Modifiers::Ctrl;
-        }
+        m = match main_modifier(config_modifier) {
+            "alt" => Modifiers::Mod1,
+            "ctrl" => Modifiers::Ctrl,
+            _ => Modifiers::Mod4,
+        };
     }
     m
 }
 
 /// Build the list of (keysym, modifiers, action) bindings.
 pub fn default_bindings(config: &crate::config::Config) -> Vec<(String, String, String)> {
-    let modified_shift = format!("{}+shift", config.modifier);
+    let modifier = main_modifier(&config.modifier);
+    let modified_shift = format!("{modifier}+shift");
     let mut binds: Vec<(String, String, String)> = vec![
         ("Return".into(), "".into(), "spawn_terminal".into()),
         ("d".into(), "".into(), "spawn_launcher".into()),
         ("q".into(), "".into(), "close".into()),
-        ("E".into(), config.modifier.clone(), "quit".into()),
+        ("E".into(), modifier.into(), "quit".into()),
         ("f".into(), "".into(), "fullscreen".into()),
         ("v".into(), "".into(), "fullscreen".into()),
         ("v".into(), modified_shift.clone(), "float".into()),
@@ -134,7 +152,7 @@ pub fn default_bindings(config: &crate::config::Config) -> Vec<(String, String, 
 /// Bind all configured bindings for a seat.
 pub fn bind_for_seat(data: &mut AppData, xkb: &RiverXkbBindingsV1, seat: &RiverSeatV1) {
     let qh = data.qh.clone().expect("qh not set");
-    let modifier = data.config.modifier.clone();
+    let modifier = main_modifier(&data.config.modifier);
     let binds = default_bindings(&data.config);
 
     for (keysym, mods, action) in binds {
@@ -144,7 +162,7 @@ pub fn bind_for_seat(data: &mut AppData, xkb: &RiverXkbBindingsV1, seat: &RiverS
             log::warn!("unknown keysym `{keysym}`, skipping `{action}`");
             continue;
         };
-        let m = parse_modifiers(&mods, &modifier);
+        let m = parse_modifiers(&mods, modifier);
         let binding = xkb.get_xkb_binding(seat, ks, m, &qh, ());
         data.bindings.push((binding, action, seat.id()));
     }
@@ -205,11 +223,9 @@ fn run_action(data: &mut AppData, action: &str) {
         None => (action, None),
     };
 
-    // Whether this action changed window management state and needs a manage
-    // sequence. Protocol requests (close/fullscreen/focus/propose_dimensions)
-    // may only be made inside a manage sequence, so we defer them to
-    // on_manage_start and request one here via manage_dirty.
-    let mut needs_manage = false;
+    // Protocol requests (close/fullscreen/focus/propose_dimensions) may only be
+    // made inside a manage sequence, so they are deferred to on_manage_start.
+    // River starts one after every binding press; no manage_dirty is needed.
 
     match name {
         "spawn_terminal" => crate::wm::spawn::spawn(&data.config.terminal),
@@ -230,32 +246,12 @@ fn run_action(data: &mut AppData, action: &str) {
             };
             if let Some(fid) = fid {
                 data.pending_close.push(fid);
-                needs_manage = true;
             }
         }
         "focus_next" | "focus_prev" => {
             let mut s = data.state.borrow_mut();
             if let Some(o) = s.active_output() {
-                let active = s.outputs[o].active_tag;
-                let ids: Vec<u32> = s
-                    .windows
-                    .iter()
-                    .filter(|w| s.tag_owner(w.tag) == Some(o) && w.tag == active)
-                    .map(|w| w.id)
-                    .collect();
-                if !ids.is_empty() {
-                    let cur = s.outputs[o].focused_window;
-                    let idx = cur
-                        .and_then(|f| ids.iter().position(|i| *i == f))
-                        .unwrap_or(0);
-                    let next = if name == "focus_next" {
-                        (idx + 1) % ids.len()
-                    } else {
-                        (idx + ids.len() - 1) % ids.len()
-                    };
-                    s.outputs[o].focused_window = Some(ids[next]);
-                    needs_manage = true;
-                }
+                s.cycle_focus(o, name == "focus_next");
             }
         }
         "focus_tag" => {
@@ -271,7 +267,6 @@ fn run_action(data: &mut AppData, action: &str) {
                     let mut s = data.state.borrow_mut();
                     if let Some(o) = s.active_output() {
                         s.focus_tag(o, tag);
-                        needs_manage = true;
                     }
                 }
                 data.pending_pointer_warp = target;
@@ -282,7 +277,6 @@ fn run_action(data: &mut AppData, action: &str) {
                 let mut s = data.state.borrow_mut();
                 if let Some(o) = s.active_output() {
                     s.send_focused_to_tag(o, tag);
-                    needs_manage = true;
                 }
             }
         }
@@ -294,7 +288,6 @@ fn run_action(data: &mut AppData, action: &str) {
                 if let Some(fid) = s.outputs[o].focused_window {
                     if let Some(w) = s.find_window_mut(fid) {
                         w.fullscreen = !w.fullscreen;
-                        needs_manage = true;
                     }
                 }
             }
@@ -337,7 +330,6 @@ fn run_action(data: &mut AppData, action: &str) {
                         w.floating = false;
                     }
                 }
-                needs_manage = true;
             }
         }
         "focus_next_output" | "focus_prev_output" => {
@@ -363,7 +355,6 @@ fn run_action(data: &mut AppData, action: &str) {
             };
             if let Some(next) = next {
                 data.pending_pointer_warp = Some(next);
-                needs_manage = true;
             }
         }
         "cycle_layout" => {
@@ -377,14 +368,12 @@ fn run_action(data: &mut AppData, action: &str) {
             let on = data.state.borrow_mut().toggle_resize_mode();
             // Re-enable/disable the resize-mode-only keybindings
             // (h/l/arrows/Escape) via a manage sequence.
-            needs_manage = true;
             log::debug!("resize mode {}", if on { "on" } else { "off" });
         }
         "exit_resize_mode" => {
             data.state.borrow_mut().resize_mode = false;
             // Disable the resize-mode-only keybindings so the plain keys are
             // delivered to focused surfaces again.
-            needs_manage = true;
             log::debug!("resize mode off");
         }
         "resize_step_left" | "resize_step_right" => {
@@ -407,19 +396,12 @@ fn run_action(data: &mut AppData, action: &str) {
                     s.clear_fullscreen_on_tag(active_tag);
                 }
             }
-            needs_manage = true;
         }
         "quit" => {
             data.quit = true;
         }
         _ => {
             log::debug!("unhandled action: {name}");
-        }
-    }
-
-    if needs_manage {
-        if let Some(wm) = &data.wm {
-            wm.manage_dirty();
         }
     }
 }
@@ -475,7 +457,7 @@ fn start_pointer_op(
     // Find the floating window under the pointer and the seat whose pointer is
     // over it. The op must run on that seat: a different seat (e.g. a second
     // pointer) would drive it, so the pressing seat could never end it.
-    let (wid, seat, px, py) = {
+    let (wid, seat) = {
         let state = data.state.borrow();
         let Some((seat, wid)) = state
             .seats
@@ -485,7 +467,7 @@ fn start_pointer_op(
         else {
             return;
         };
-        (wid, seat.proxy.clone(), seat.pointer_x, seat.pointer_y)
+        (wid, seat.proxy.clone())
     };
 
     let (fx, fy, fw, fh) = {
@@ -514,8 +496,6 @@ fn start_pointer_op(
     data.pending_op = Some(PointerOp {
         window: wid,
         kind,
-        start_x: px,
-        start_y: py,
         start_float_x: fx,
         start_float_y: fy,
         start_w: fw,
@@ -523,9 +503,6 @@ fn start_pointer_op(
         edges,
         seat,
     });
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
-    }
 }
 
 /// Start an interactive move/resize requested by a window itself (e.g. a
@@ -564,20 +541,11 @@ pub fn start_interactive_op(
         }
     }
 
-    // Anchor the op at the seat's current pointer position and the window's
-    // float geometry.
-    let (px, py, fx, fy, fw, fh) = {
+    // Anchor the op at the window's float geometry.
+    let (fx, fy, fw, fh) = {
         let state = data.state.borrow();
-        let seat_pos = state
-            .seats
-            .iter()
-            .find(|s| s.proxy.id() == seat.id())
-            .map(|s| (s.pointer_x, s.pointer_y))
-            .unwrap_or((0, 0));
         match state.find_window(wid) {
-            Some(w) => (
-                seat_pos.0, seat_pos.1, w.float_x, w.float_y, w.float_w, w.float_h,
-            ),
+            Some(w) => (w.float_x, w.float_y, w.float_w, w.float_h),
             None => return,
         }
     };
@@ -585,8 +553,6 @@ pub fn start_interactive_op(
     data.pending_op = Some(PointerOp {
         window: wid,
         kind,
-        start_x: px,
-        start_y: py,
         start_float_x: fx,
         start_float_y: fy,
         start_w: fw,
@@ -594,21 +560,20 @@ pub fn start_interactive_op(
         edges,
         seat,
     });
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
-    }
 }
 
-/// Apply a cumulative pointer delta to the active operation.
+/// Smallest side an interactive resize can give a floating window.
+const MIN_FLOAT_SIZE: i32 = 50;
+
+/// Apply a pointer delta to the active operation. `dx`/`dy` are the total
+/// motion since the op started (`river_seat_v1.op_delta`), not a position.
 pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
     let Some(op) = data.pointer_op.as_ref() else {
         return;
     };
-    let (window, kind, sx, sy, sfx, sfy, sw, sh, edges) = (
+    let (window, kind, sfx, sfy, sw, sh, edges) = (
         op.window,
         op.kind,
-        op.start_x,
-        op.start_y,
         op.start_float_x,
         op.start_float_y,
         op.start_w,
@@ -622,35 +587,45 @@ pub fn apply_pointer_delta(data: &mut AppData, dx: i32, dy: i32) {
     };
     match kind {
         OpKind::Move => {
-            w.float_x = sfx + (dx - sx);
-            w.float_y = sfy + (dy - sy);
+            w.float_x = sfx + dx;
+            w.float_y = sfy + dy;
         }
         OpKind::Resize => {
-            let edx = dx - sx;
-            let edy = dy - sy;
             // Grow/shrink in the direction of the dragged edge; dragging a
             // top/left edge also moves the window origin so the opposite
             // edge stays fixed.
-            let mut nx = sfx;
-            let mut ny = sfy;
             let mut nw = sw as i32;
             let mut nh = sh as i32;
             if edges.contains(Edges::Left) {
-                nx += edx;
-                nw -= edx;
+                nw -= dx;
             } else {
-                nw += edx;
+                nw += dx;
             }
             if edges.contains(Edges::Top) {
-                ny += edy;
-                nh -= edy;
+                nh -= dy;
             } else {
-                nh += edy;
+                nh += dy;
             }
-            w.float_x = nx;
-            w.float_y = ny;
-            w.float_w = nw.max(50) as u32;
-            w.float_h = nh.max(50) as u32;
+            // Limit the size first and derive the origin from the result:
+            // otherwise the window slides once it stops shrinking.
+            let (nw, nh) = crate::wm::clamp_to_hints(
+                nw.max(MIN_FLOAT_SIZE) as u32,
+                nh.max(MIN_FLOAT_SIZE) as u32,
+                w.min_width,
+                w.min_height,
+                w.max_width,
+                w.max_height,
+            );
+            w.float_x = sfx;
+            w.float_y = sfy;
+            if edges.contains(Edges::Left) {
+                w.float_x += sw as i32 - nw as i32;
+            }
+            if edges.contains(Edges::Top) {
+                w.float_y += sh as i32 - nh as i32;
+            }
+            w.float_w = nw;
+            w.float_h = nh;
         }
     }
 }
@@ -661,9 +636,6 @@ pub fn end_pointer_op(data: &mut AppData) {
     // state).
     if data.pointer_op.is_some() || data.pending_op.is_some() {
         data.op_end_requested = true;
-        if let Some(wm) = &data.wm {
-            wm.manage_dirty();
-        }
     }
 }
 
@@ -817,6 +789,26 @@ mod tests {
     }
 
     #[test]
+    fn main_modifier_never_resolves_to_plain_keys() {
+        assert_eq!(parse_modifiers("", "Super"), Modifiers::Mod4);
+        assert_eq!(parse_modifiers("", "control"), Modifiers::Ctrl);
+        assert_eq!(parse_modifiers("", "ALT"), Modifiers::Mod1);
+        assert_eq!(parse_modifiers("", "tpyo"), Modifiers::Mod4);
+
+        // Shifted defaults must keep the main modifier too.
+        let config = Config {
+            modifier: "tpyo".into(),
+            ..Config::default()
+        };
+        for (_, mods, action) in default_bindings(&config) {
+            if !is_resize_binding(&action) {
+                let m = parse_modifiers(&mods, &config.modifier);
+                assert!(m.contains(Modifiers::Mod4), "{action} bound to {mods:?}");
+            }
+        }
+    }
+
+    #[test]
     fn modifier_parser_accepts_none() {
         assert!(parse_modifiers("none", "super").is_empty());
     }
@@ -897,6 +889,55 @@ mod tests {
             cursor_shape(OpKind::Resize, E::Left | E::Right | E::Top),
             Shape::EwResize
         );
+    }
+
+    /// Drag a floating 400x300 window at (300, 200) by `delta`.
+    fn drag(kind: OpKind, edges: Edges, delta: (i32, i32)) -> (i32, i32, u32, u32) {
+        use crate::test_util::{add_window, app, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let id = add_window(&mut state, 0);
+        state.find_window_mut(id).unwrap().floating = true;
+        let mut data = app(state);
+        data.pointer_op = Some(PointerOp {
+            window: id,
+            kind,
+            start_float_x: 300,
+            start_float_y: 200,
+            start_w: 400,
+            start_h: 300,
+            edges,
+            seat: null_proxy(),
+        });
+        apply_pointer_delta(&mut data, delta.0, delta.1);
+        let state = data.state.borrow();
+        let w = state.find_window(id).unwrap();
+        (w.float_x, w.float_y, w.float_w, w.float_h)
+    }
+
+    #[test]
+    fn op_delta_is_relative_to_the_op_start() {
+        // The pointer's start position used to be subtracted from the delta,
+        // so the window jumped up and left by the pointer coordinates.
+        assert_eq!(
+            drag(OpKind::Move, Edges::empty(), (1, -2)),
+            (301, 198, 400, 300)
+        );
+        assert_eq!(
+            drag(OpKind::Resize, Edges::Right | Edges::Bottom, (10, 20)),
+            (300, 200, 410, 320)
+        );
+        assert_eq!(
+            drag(OpKind::Resize, Edges::Left | Edges::Top, (10, 20)),
+            (310, 220, 390, 280)
+        );
+    }
+
+    #[test]
+    fn resizing_past_the_minimum_keeps_the_opposite_edge() {
+        // The window starts at (300, 200) 400x300: right edge 700, bottom 500.
+        let (x, y, w, h) = drag(OpKind::Resize, Edges::Left | Edges::Top, (600, 600));
+        assert_eq!((w, h), (50, 50));
+        assert_eq!((x + w as i32, y + h as i32), (700, 500));
     }
 
     #[test]

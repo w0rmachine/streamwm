@@ -4,6 +4,9 @@
 //! - `RiverLayerShellOutputV1`: NonExclusiveArea
 //! - `RiverSeatV1`: PointerEnter, PointerLeave, PointerPosition, WindowInteraction, OpDelta, OpRelease, Removed
 //! - `WlOutput`: Name
+//!
+//! Handlers only update state: river follows each of these events with a
+//! `manage_start`, so sending `manage_dirty` too would run a second pass.
 
 use wayland_client::{
     protocol::{
@@ -16,6 +19,9 @@ use wayland_client::{
 use crate::connection::AppData;
 use crate::protocols::layer_shell::river_layer_shell_output_v1::{
     Event as LayerOutputEvent, RiverLayerShellOutputV1,
+};
+use crate::protocols::layer_shell::river_layer_shell_seat_v1::{
+    Event as LayerSeatEvent, RiverLayerShellSeatV1,
 };
 use crate::protocols::wm::river_output_v1::{Event as OutputEvent, RiverOutputV1};
 use crate::protocols::wm::river_seat_v1::{Event as SeatEvent, RiverSeatV1};
@@ -33,7 +39,6 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
         _qh: &QueueHandle<Self>,
     ) {
         let oid = window.id();
-        let mut needs_manage = false;
 
         // Interactive move/resize requests mutate op + float state through
         // `start_interactive_op`, which needs `&mut data`; handle them before
@@ -139,7 +144,6 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                     }
                     w.app_id = app_id;
                 }
-                state.mark_dirty();
             }
             WindowEvent::Title { title } => {
                 if let Some(w) = state.find_window_mut(id) {
@@ -211,7 +215,6 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                         w.float_y = y;
                     }
                 }
-                state.mark_dirty();
             }
             WindowEvent::FullscreenRequested { .. } => {
                 // Honor a client-initiated fullscreen request (e.g. the `f`/
@@ -226,7 +229,6 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                         w.title
                     );
                     w.fullscreen = true;
-                    needs_manage = true;
                 }
             }
             WindowEvent::ExitFullscreenRequested => {
@@ -238,7 +240,6 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                         w.title
                     );
                     w.fullscreen = false;
-                    needs_manage = true;
                 }
             }
             WindowEvent::MaximizeRequested => {
@@ -251,18 +252,15 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 // Ignored for the same reason: no tiling "maximize" state.
             }
             WindowEvent::MinimizeRequested => {
-                // Hide the window until it is interacted with again; streamwm
-                // has no minimize state, so hidden + tag focus is the analog.
+                // Hide the window until focus_next/focus_prev or the socket's
+                // `focus_window` reaches it. River would keep a fullscreen
+                // window over the output, so leave fullscreen as well.
                 if let Some(w) = state.find_window_mut(id) {
                     w.minimized = true;
-                    needs_manage = true;
+                    w.fullscreen = false;
                 }
             }
             _ => {}
-        }
-        drop(state);
-        if needs_manage {
-            request_manage(data);
         }
     }
 }
@@ -282,14 +280,12 @@ impl Dispatch<RiverOutputV1, ()> for AppData {
         // Output indices shift when one is removed, so every arm re-finds its
         // output by object id instead of holding an index across mutations.
         let idx = || state.outputs.iter().position(|o| o.proxy.id() == oid);
-        let mut changed = false;
         match event {
             OutputEvent::Position { x, y } => {
                 if let Some(idx) = idx() {
                     state.outputs[idx].x = x;
                     state.outputs[idx].y = y;
                     state.repair_outputs();
-                    changed = true;
                 }
             }
             OutputEvent::Dimensions { width, height } => {
@@ -297,7 +293,6 @@ impl Dispatch<RiverOutputV1, ()> for AppData {
                     state.outputs[idx].width = width as u32;
                     state.outputs[idx].height = height as u32;
                     state.repair_outputs();
-                    changed = true;
                 }
             }
             OutputEvent::WlOutput { name } => {
@@ -315,13 +310,8 @@ impl Dispatch<RiverOutputV1, ()> for AppData {
                 if let Some(idx) = idx() {
                     state.remove_output(idx);
                     data.layer_default_set = false;
-                    changed = true;
                 }
             }
-        }
-        drop(state);
-        if changed {
-            request_manage(data);
         }
     }
 }
@@ -357,8 +347,32 @@ impl Dispatch<RiverLayerShellOutputV1, ()> for AppData {
         output.usable_width = width.max(0) as u32;
         output.usable_height = height.max(0) as u32;
         state.repair_outputs();
-        drop(state);
-        request_manage(data);
+    }
+}
+
+/// Track whether a layer surface has keyboard focus, so the manage pass does
+/// not take it away (see [`crate::state::Seat::take_focus_request`]).
+impl Dispatch<RiverLayerShellSeatV1, ()> for AppData {
+    fn event(
+        data: &mut Self,
+        layer_seat: &RiverLayerShellSeatV1,
+        event: LayerSeatEvent,
+        _ud: &(),
+        _conn: &WlConnection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let oid = layer_seat.id();
+        let mut state = data.state.borrow_mut();
+        if let Some(seat) = state
+            .seats
+            .iter_mut()
+            .find(|s| s.layer.as_ref().is_some_and(|layer| layer.id() == oid))
+        {
+            seat.layer_focused = match event {
+                LayerSeatEvent::FocusExclusive | LayerSeatEvent::FocusNonExclusive => true,
+                LayerSeatEvent::FocusNone => false,
+            };
+        }
     }
 }
 
@@ -426,7 +440,6 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
         }
 
         let mut state = data.state.borrow_mut();
-        let mut output_focus_changed = false;
 
         // Cursor: bind this seat's wl_seat and take a wl_pointer from it. River
         // shows what the WM sets on it whenever no client has pointer focus,
@@ -446,7 +459,6 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                         seat.cursor_shape = shape;
                     }
                 }
-                return;
             }
             SeatEvent::PointerEnter { window } => {
                 if let Some(wid) = state.find_window_by_proxy(&window) {
@@ -456,9 +468,7 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                 }
                 if data.config.focus_follows_mouse {
                     if let Some(wid) = state.find_window_by_proxy(&window) {
-                        if focus_window_on_output(&mut state, wid) {
-                            request_manage(data);
-                        }
+                        focus_window_on_output(&mut state, wid);
                     }
                 }
             }
@@ -469,15 +479,15 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
             }
             SeatEvent::WindowInteraction { window } => {
                 // A pointer button press / touch on a window: focus it,
-                // regardless of focus-follows-mouse, and restore it if it was
-                // minimized (river sends this even for a hidden window, e.g.
-                // from a taskbar, so this is the only way back). River starts a
-                // manage sequence after this event, so no extra request.
+                // regardless of focus-follows-mouse. River starts a manage
+                // sequence after this event, so no extra request.
                 if let Some(wid) = state.find_window_by_proxy(&window) {
-                    if let Some(w) = state.find_window_mut(wid) {
-                        w.minimized = false;
-                    }
                     focus_window_on_output(&mut state, wid);
+                    // Clicking the already focused window takes the keyboard
+                    // back from a layer surface.
+                    if let Some(seat) = state.seats.iter_mut().find(|s| s.proxy.id() == sid) {
+                        seat.layer_focused = false;
+                    }
                 }
             }
             SeatEvent::PointerPosition { x, y } => {
@@ -502,7 +512,6 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                     if let Some(new_out) = target {
                         if prev != Some(new_out) {
                             state.focused_output = Some(new_out);
-                            output_focus_changed = true;
                         }
                     }
                 }
@@ -517,11 +526,6 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                 state.seats.retain(|s| s.proxy.id() != sid);
             }
             _ => {}
-        }
-
-        drop(state);
-        if output_focus_changed {
-            request_manage(data);
         }
     }
 }
@@ -553,24 +557,24 @@ impl Dispatch<WlOutput, u32> for AppData {
 /// Goes through [`State::switch_active_tag`] rather than setting `active_tag`
 /// directly: switching a tag must clear fullscreen on the tag left behind, or
 /// river keeps drawing the fullscreen window over both tags.
-fn focus_window_on_output(state: &mut State, wid: u32) -> bool {
+fn focus_window_on_output(state: &mut State, wid: u32) {
     let Some(w) = state.find_window(wid) else {
-        return false;
+        return;
     };
-    let tag = w.tag;
+    let (tag, minimized) = (w.tag, w.minimized);
     let Some(output) = state.tag_owner(tag).filter(|o| *o < state.outputs.len()) else {
-        return false;
+        return;
     };
-    if state.focused_output == Some(output)
+    if !minimized
+        && state.focused_output == Some(output)
         && state.outputs[output].active_tag == tag
         && state.outputs[output].focused_window == Some(wid)
     {
-        return false;
+        return;
     }
     state.focused_output = Some(output);
-    state.outputs[output].focused_window = Some(wid);
+    state.focus_window(output, wid);
     state.switch_active_tag(output, tag);
-    true
 }
 
 /// Set the pointer cursor river shows while no client has pointer focus.
@@ -589,11 +593,5 @@ pub fn set_seat_cursor(
         .find(|s| s.proxy.id() == seat.id())
     {
         seat.set_cursor(shape);
-    }
-}
-
-fn request_manage(data: &AppData) {
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
     }
 }

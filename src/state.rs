@@ -193,6 +193,11 @@ pub struct Seat {
     /// Layer-shell seat state (created once via get_seat).
     pub layer:
         Option<crate::protocols::layer_shell::river_layer_shell_seat_v1::RiverLayerShellSeatV1>,
+    /// A layer surface (launcher, bar popup) holds or was offered keyboard
+    /// focus, per the last `river_layer_shell_seat_v1` event.
+    pub layer_focused: bool,
+    /// Window focus last requested on this seat (`Some(None)` = cleared).
+    pub requested_focus: Option<Option<u32>>,
     /// `wl_pointer` of the seat's `wl_seat`: river shows the cursor the WM
     /// sets here whenever no client has pointer focus (during pointer ops).
     pub pointer: Option<wayland_client::protocol::wl_pointer::WlPointer>,
@@ -211,9 +216,24 @@ impl Seat {
             pointer_y: 0,
             pointer_window: None,
             layer: None,
+            layer_focused: false,
+            requested_focus: None,
             pointer: None,
             cursor_shape: None,
         }
+    }
+
+    /// Whether this manage pass should request keyboard focus for `target`.
+    ///
+    /// Any focus request takes the keyboard away from a layer surface with
+    /// non-exclusive focus, so while one has it only a change of target (the
+    /// user picked another window) counts.
+    pub fn take_focus_request(&mut self, target: Option<u32>) -> bool {
+        if self.layer_focused && self.requested_focus == Some(target) {
+            return false;
+        }
+        self.requested_focus = Some(target);
+        true
     }
 
     /// Show `shape` (e.g. move, resize) as the WM's cursor, falling back to
@@ -272,6 +292,9 @@ pub struct State {
     pub tags: Vec<Tag>,
     /// The output index that currently has seat focus.
     pub focused_output: Option<usize>,
+    /// Tag shown on the last output when it was removed, shown again on the
+    /// next output to appear.
+    pub restore_tag: Option<usize>,
     /// Default master fraction applied to newly created tags.
     pub default_master_fraction: f64,
     /// Whether the WM is in resize mode (arrow keys resize the layout).
@@ -291,6 +314,7 @@ impl State {
                 .map(|_| Tag::unassigned(default_master_fraction))
                 .collect(),
             focused_output: None,
+            restore_tag: None,
             default_master_fraction,
             resize_mode: false,
             pending_apply: false,
@@ -386,12 +410,25 @@ impl State {
             .unwrap_or(false)
     }
 
-    /// Assign the first unassigned tag to an output (used on output creation).
+    /// Give a new output its first tag: normally the first unassigned one.
+    ///
+    /// When no output owns any tag (startup, or every output went away for a
+    /// moment) the output adopts all tags holding windows and shows the tag
+    /// that was last on screen, so no window is left on an ownerless tag.
     pub fn assign_initial_tag(&mut self, output_idx: usize) {
         if self.tags.iter().any(|t| t.output == Some(output_idx)) {
             return;
         }
-        let tag = self.tags.iter().position(|t| t.output.is_none());
+        let tag = if self.tags.iter().all(|t| t.output.is_none()) {
+            let occupied: Vec<usize> = self.windows.iter().map(|w| w.tag).collect();
+            for &tag in &occupied {
+                self.tags[tag].output = Some(output_idx);
+            }
+            let shown = self.restore_tag.take();
+            shown.or(occupied.into_iter().min()).or(Some(0))
+        } else {
+            self.claimable_tag()
+        };
         if let Some(tag) = tag {
             self.tags[tag].output = Some(output_idx);
             if let Some(o) = self.outputs.get_mut(output_idx) {
@@ -401,10 +438,35 @@ impl State {
         self.normalize_outputs();
     }
 
+    /// The tag an output without any tag may take: the first unassigned one,
+    /// else the last tag that is empty and not shown on its output. `None` when
+    /// every tag holds windows or is on screen.
+    fn claimable_tag(&self) -> Option<usize> {
+        let spare = |tag: &usize| {
+            let shown = self
+                .tag_owner(*tag)
+                .and_then(|o| self.outputs.get(o))
+                .is_some_and(|o| o.active_tag == *tag);
+            !shown && self.windows.iter().all(|w| w.tag != *tag)
+        };
+        self.tags
+            .iter()
+            .position(|t| t.output.is_none())
+            .or_else(|| (0..self.tags.len()).rev().find(spare))
+    }
+
     /// Remove an output and migrate its tags to the first remaining output.
     pub fn remove_output(&mut self, idx: usize) {
         if idx >= self.outputs.len() {
             return;
+        }
+        // river exits fullscreen for windows on a removed output. Drop our flag
+        // too; the next manage pass sees it differ from `fullscreen_applied`
+        // and informs the window. Must run while the tags still name `idx`.
+        for tag in 0..self.tags.len() {
+            if self.tag_owner(tag) == Some(idx) {
+                self.clear_fullscreen_on_tag(tag);
+            }
         }
         let removed = self.outputs.remove(idx);
         if let Some(layer) = &removed.layer {
@@ -415,6 +477,9 @@ impl State {
         }
         removed.proxy.destroy();
         let remaining = self.outputs.len();
+        if remaining == 0 {
+            self.restore_tag = Some(removed.active_tag);
+        }
         let mut owners: Vec<Option<usize>> = self.tags.iter().map(|t| t.output).collect();
         remap_tag_owners(&mut owners, idx, remaining);
         for (tag, owner) in self.tags.iter_mut().zip(owners) {
@@ -454,7 +519,7 @@ impl State {
             if self.tag_owner(self.outputs[output_idx].active_tag) != Some(output_idx) {
                 if let Some(tag) = self.best_tag_for_output(output_idx) {
                     self.outputs[output_idx].active_tag = tag;
-                } else if let Some(tag) = self.tags.iter().position(|t| t.output.is_none()) {
+                } else if let Some(tag) = self.claimable_tag() {
                     self.tags[tag].output = Some(output_idx);
                     self.outputs[output_idx].active_tag = tag;
                 }
@@ -546,33 +611,27 @@ impl State {
         match owner {
             None => {
                 self.tags[tag].output = Some(output_idx);
-                self.activate_tag(output_idx, tag);
+                self.switch_active_tag(output_idx, tag);
             }
             Some(owner) if owner == output_idx => {
-                self.activate_tag(output_idx, tag);
+                self.switch_active_tag(output_idx, tag);
             }
             Some(owner) => {
                 self.focused_output = Some(owner);
-                self.activate_tag(owner, tag);
+                self.switch_active_tag(owner, tag);
             }
         }
         self.mark_dirty();
     }
 
-    /// Make `tag` the active tag of `output_idx`. The tag left behind keeps
-    /// its output even when empty: dropping it leaves the output tagless, and
-    /// `normalize_outputs` then gives it the lowest free tag index instead.
-    fn activate_tag(&mut self, output_idx: usize, tag: usize) {
-        let old = self.outputs[output_idx].active_tag;
-        self.outputs[output_idx].active_tag = tag;
-        self.clear_fullscreen_on_tag(old);
-        self.refocus_output(output_idx);
-    }
-
     /// Make `tag` the active tag of `output_idx`, clearing fullscreen on any
     /// windows left on the previously active tag (river keeps a fullscreen
     /// window drawn over everything, which would merge two tags' windows).
-    /// Used by pointer-driven focus, which bypasses [`activate_tag`].
+    /// Re-activating the tag already shown leaves its fullscreen window alone.
+    ///
+    /// The tag left behind keeps its output even when empty: dropping it leaves
+    /// the output tagless, and `normalize_outputs` then gives it the lowest free
+    /// tag index instead.
     pub fn switch_active_tag(&mut self, output_idx: usize, tag: usize) {
         if output_idx >= self.outputs.len() {
             return;
@@ -622,14 +681,84 @@ impl State {
         if self.tags[tag].output.is_none() {
             self.tags[tag].output = Some(output_idx);
         }
+        let target = self.tag_owner(tag).unwrap_or(output_idx);
+        let from = output_area(&self.outputs[output_idx]);
+        let to = self.outputs.get(target).map(output_area).unwrap_or(from);
+        let shown = self
+            .outputs
+            .get(target)
+            .is_some_and(|o| o.active_tag == tag);
         if let Some(w) = self.find_window_mut(fid) {
             w.tag = tag;
+            if target != output_idx {
+                // Float coordinates are global: keep the offset within the
+                // output, or the window stays drawn on the one it left.
+                let (x, y) = clamp_rect_to_area(
+                    w.float_x - from.0 + to.0,
+                    w.float_y - from.1 + to.1,
+                    w.float_w,
+                    w.float_h,
+                    to.0,
+                    to.1,
+                    to.2,
+                    to.3,
+                );
+                w.float_x = x;
+                w.float_y = y;
+                // Fullscreen is bound to an output: request it again there.
+                w.fullscreen_applied &= !w.fullscreen;
+            }
+            if !shown && w.fullscreen {
+                // Hidden tags hold no fullscreen windows. `applied` stays set
+                // so the manage pass sends the exit.
+                w.fullscreen = false;
+                w.fullscreen_applied = true;
+            }
         }
         self.refocus_output(output_idx);
         self.mark_dirty();
     }
 
-    /// Recompute the focused window for an output.
+    /// Focus `id` on `output_idx`, restoring it if it was minimized.
+    pub fn focus_window(&mut self, output_idx: usize, id: u32) {
+        if let Some(w) = self.find_window_mut(id) {
+            w.minimized = false;
+        }
+        if let Some(o) = self.outputs.get_mut(output_idx) {
+            o.focused_window = Some(id);
+        }
+    }
+
+    /// Focus the next (or previous) window on the active tag of `output_idx`.
+    /// Minimized windows take part and are restored: this is the keyboard way
+    /// to get them back. Returns whether there was a window to focus.
+    pub fn cycle_focus(&mut self, output_idx: usize, forward: bool) -> bool {
+        let Some(output) = self.outputs.get(output_idx) else {
+            return false;
+        };
+        let (active, current) = (output.active_tag, output.focused_window);
+        let ids: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active)
+            .map(|w| w.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let n = ids.len();
+        let next = match current.and_then(|f| ids.iter().position(|i| *i == f)) {
+            Some(i) if forward => (i + 1) % n,
+            Some(i) => (i + n - 1) % n,
+            None if forward => 0,
+            None => n - 1,
+        };
+        self.focus_window(output_idx, ids[next]);
+        true
+    }
+
+    /// Recompute the focused window for an output. Minimized windows are not
+    /// eligible: keys would go to a window that is not on screen.
     pub fn refocus_output(&mut self, output_idx: usize) {
         let active = self.outputs[output_idx].active_tag;
         let focused = self.outputs[output_idx].focused_window;
@@ -637,7 +766,7 @@ impl State {
         // output.
         let keep = focused
             .and_then(|fid| self.find_window(fid))
-            .map(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active)
+            .map(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active && !w.minimized)
             .unwrap_or(false);
 
         let new_focused = if keep {
@@ -646,7 +775,9 @@ impl State {
             // Pick the first window on the active tag of this output.
             self.windows
                 .iter()
-                .find(|w| self.tag_owner(w.tag) == Some(output_idx) && w.tag == active)
+                .find(|w| {
+                    self.tag_owner(w.tag) == Some(output_idx) && w.tag == active && !w.minimized
+                })
                 .map(|w| w.id)
         };
 
@@ -877,6 +1008,21 @@ mod tests {
     }
 
     #[test]
+    fn refocusing_the_shown_tag_keeps_fullscreen() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        let id = add_window(&mut state, 0);
+        state.find_window_mut(id).unwrap().fullscreen = true;
+
+        state.focus_tag(0, 0);
+        state.focus_tag(1, 0); // from the other output
+        assert!(state.find_window(id).unwrap().fullscreen);
+
+        state.focus_tag(0, 4);
+        assert!(!state.find_window(id).unwrap().fullscreen);
+    }
+
+    #[test]
     fn send_to_the_current_tag_is_a_no_op() {
         // Moving a window to the tag it is already on used to unassign that
         // tag as "empty" and leave every window on it invisible.
@@ -903,6 +1049,124 @@ mod tests {
         assert!(!state.window_is_visible(state.find_window(wid).unwrap()));
         assert_eq!(state.find_window(wid).unwrap().tag, 2);
         assert_eq!(state.tag_owner(2), Some(0));
+    }
+
+    #[test]
+    fn sending_to_another_output_moves_floats_and_fullscreen() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        let id = add_window(&mut state, 0);
+        state.outputs[0].focused_window = Some(id);
+        let w = state.find_window_mut(id).unwrap();
+        w.floating = true;
+        (w.float_x, w.float_y) = (100, 50);
+        w.fullscreen = true;
+        w.fullscreen_applied = true;
+
+        // Tag 1 is shown on output 1, whose origin is x=1000.
+        state.send_focused_to_tag(0, 1);
+        let w = state.find_window(id).unwrap();
+        assert_eq!((w.float_x, w.float_y), (1100, 50));
+        assert!(w.fullscreen && !w.fullscreen_applied, "requested again");
+    }
+
+    #[test]
+    fn sending_to_a_hidden_tag_exits_fullscreen() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let id = add_window(&mut state, 0);
+        state.outputs[0].focused_window = Some(id);
+        let w = state.find_window_mut(id).unwrap();
+        w.fullscreen = true;
+        w.fullscreen_applied = true;
+
+        state.send_focused_to_tag(0, 3);
+        let w = state.find_window(id).unwrap();
+        assert!(!w.fullscreen && w.fullscreen_applied, "exit is sent");
+    }
+
+    #[test]
+    fn windows_come_back_after_every_output_vanished() {
+        use crate::test_util::{add_window, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        state.focus_tag(0, 5);
+        state.focus_tag(0, 3);
+        let shown = add_window(&mut state, 3);
+        add_window(&mut state, 5);
+        state.remove_output(0);
+
+        for i in 0..2 {
+            state.outputs.push(Output::new(null_proxy()));
+            state.assign_initial_tag(i);
+        }
+        assert!(state.window_is_visible(state.find_window(shown).unwrap()));
+        assert_eq!(state.tag_owner(5), Some(0));
+        assert_eq!(state.outputs[1].active_tag, 0, "second gets a free tag");
+        assert_eq!(state.tag_owner(0), Some(1));
+    }
+
+    #[test]
+    fn a_new_output_takes_an_empty_hidden_tag_when_none_are_free() {
+        use crate::test_util::{add_window, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        for tag in 0..NUM_TAGS {
+            state.focus_tag(0, tag);
+        }
+        // Tag 8 is shown and tag 7 holds a window, so tag 6 is the spare one.
+        add_window(&mut state, 7);
+        state.outputs.push(Output::new(null_proxy()));
+        state.assign_initial_tag(1);
+
+        assert_eq!(state.outputs[1].active_tag, 6);
+        assert_eq!(state.tag_owner(6), Some(1));
+        assert_eq!(state.outputs[0].active_tag, 8);
+        assert_eq!(state.tag_owner(7), Some(0));
+    }
+
+    #[test]
+    fn minimized_window_loses_focus_and_comes_back_by_cycling() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let a = add_window(&mut state, 0);
+        let b = add_window(&mut state, 0);
+        state.focus_window(0, a);
+        state.find_window_mut(a).unwrap().minimized = true;
+        state.refocus_output(0);
+        assert_eq!(state.outputs[0].focused_window, Some(b));
+
+        assert!(state.cycle_focus(0, true));
+        assert_eq!(state.outputs[0].focused_window, Some(a));
+        assert!(!state.find_window(a).unwrap().minimized);
+
+        // Also when nothing visible is left to cycle from.
+        for w in &mut state.windows {
+            w.minimized = true;
+        }
+        state.refocus_output(0);
+        assert_eq!(state.outputs[0].focused_window, None);
+        assert!(state.cycle_focus(0, true));
+        assert_eq!(state.outputs[0].focused_window, Some(a));
+    }
+
+    #[test]
+    fn layer_surface_keeps_focus_until_the_target_changes() {
+        let mut seat = Seat::new(null_proxy());
+        assert!(seat.take_focus_request(Some(1)));
+        assert!(seat.take_focus_request(Some(1)), "repeats are harmless");
+
+        seat.layer_focused = true;
+        assert!(
+            !seat.take_focus_request(Some(1)),
+            "popup keeps the keyboard"
+        );
+        assert!(
+            seat.take_focus_request(Some(2)),
+            "another window was picked"
+        );
+        assert!(!seat.take_focus_request(Some(2)));
+
+        seat.layer_focused = false;
+        assert!(seat.take_focus_request(Some(2)), "focus returns on close");
     }
 
     #[test]

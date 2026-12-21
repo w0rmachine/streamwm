@@ -543,6 +543,7 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
             let mut s = data.state.borrow_mut();
             if let Some(idx) = s.find_output_by_name(&name) {
                 s.focused_output = Some(idx);
+                s.mark_dirty();
             }
         }
         Command::FocusWindow(app_id, title) => {
@@ -570,7 +571,8 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
                 if let Some(output) = s.tag_owner(tag).filter(|o| *o < s.outputs.len()) {
                     s.focused_output = Some(output);
                     s.switch_active_tag(output, tag);
-                    s.outputs[output].focused_window = Some(wid);
+                    s.focus_window(output, wid);
+                    s.mark_dirty();
                 }
             }
         }
@@ -582,13 +584,9 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
         Command::Quit => {
             data.quit = true;
         }
-        Command::Refresh => {}
+        Command::Refresh => data.state.borrow_mut().mark_dirty(),
     }
-
-    // Trigger a manage sequence so the changes take effect.
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
-    }
+    // The event loop turns the dirty mark into one manage sequence.
 }
 
 /// Push the current state to any `subscribe` clients.
@@ -863,6 +861,16 @@ mod tests {
 
         apply_command(&mut data, Command::FocusWindow("foot".into(), None));
         assert_eq!(state.borrow().outputs[0].focused_window, Some(first));
+    }
+
+    #[test]
+    fn focus_window_restores_a_minimized_window() {
+        let (state, mut data) = app();
+        let mut w = window("foot", "hidden");
+        w.minimized = true;
+        state.borrow_mut().windows.push(w);
+        apply_command(&mut data, Command::FocusWindow("foot".into(), None));
+        assert!(!state.borrow().windows[0].minimized);
     }
 
     #[test]

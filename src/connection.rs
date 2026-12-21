@@ -89,10 +89,6 @@ pub struct PointerOp {
     pub window: u32,
     /// Type of pointer operation (Move or Resize).
     pub kind: OpKind,
-    /// Initial pointer X position (logical pixels) when operation started.
-    pub start_x: i32,
-    /// Initial pointer Y position (logical pixels) when operation started.
-    pub start_y: i32,
     /// Window float X coordinate at operation start.
     pub start_float_x: i32,
     /// Window float Y coordinate at operation start.
@@ -412,7 +408,6 @@ delegate_noop!(AppData: ignore WlPointer);
 delegate_noop!(AppData: ignore WpCursorShapeManagerV1);
 delegate_noop!(AppData: ignore WpCursorShapeDeviceV1);
 delegate_noop!(AppData: ignore crate::protocols::layer_shell::river_layer_shell_v1::RiverLayerShellV1);
-delegate_noop!(AppData: ignore crate::protocols::layer_shell::river_layer_shell_seat_v1::RiverLayerShellSeatV1);
 
 #[cfg(test)]
 mod tests {

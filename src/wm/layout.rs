@@ -40,13 +40,18 @@ pub fn geometry_of(state: &State, config: &Config, id: u32) -> Option<Geometry> 
         .map(|(_, g)| g)
 }
 
-/// Visible (non-floating) windows for an output, in master+stack order.
+/// Visible (non-floating, non-minimized) windows for an output, in master+stack order.
 fn visible_windows(state: &State, output_idx: usize) -> Vec<u32> {
     let active = state.outputs[output_idx].active_tag;
     state
         .windows
         .iter()
-        .filter(|w| state.tag_owner(w.tag) == Some(output_idx) && w.tag == active && !w.floating)
+        .filter(|w| {
+            state.tag_owner(w.tag) == Some(output_idx)
+                && w.tag == active
+                && !w.floating
+                && !w.minimized
+        })
         .map(|w| w.id)
         .collect()
 }
@@ -67,10 +72,6 @@ fn compute_output(state: &State, output_idx: usize, config: &Config) -> Vec<(u32
 
     let master_fraction = state.active_master_fraction(output_idx);
 
-    // The last stack tile reaches the bottom of the usable area (not the
-    // output), so a bottom panel does not push windows off screen.
-    let bottom = area_y + area_h as i32;
-
     compute_tiling(
         &ids,
         Geometry {
@@ -79,7 +80,6 @@ fn compute_output(state: &State, output_idx: usize, config: &Config) -> Vec<(u32
             width: area_w,
             height: area_h,
         },
-        bottom,
         gap,
         master_fraction,
     )
@@ -88,7 +88,6 @@ fn compute_output(state: &State, output_idx: usize, config: &Config) -> Vec<(u32
 fn compute_tiling(
     ids: &[u32],
     area: Geometry,
-    area_bottom: i32,
     gap: i32,
     master_fraction: f64,
 ) -> Vec<(u32, Geometry)> {
@@ -128,7 +127,7 @@ fn compute_tiling(
         // The last tile absorbs the rounding remainder so the stack ends
         // exactly on the area's bottom edge.
         let h = if i + 1 == n - 1 {
-            (area_bottom - gap - y).max(0) as u32
+            (area.y + area.height as i32 - y).max(0) as u32
         } else {
             stack_h
         };
@@ -260,34 +259,35 @@ mod tests {
 
     #[test]
     fn tiling_empty_has_no_geometry() {
-        assert!(compute_tiling(&[], area(0, 0, 100, 100), 100, 4, 0.55).is_empty());
+        assert!(compute_tiling(&[], area(0, 0, 100, 100), 4, 0.55).is_empty());
     }
 
     #[test]
     fn tiling_single_window_fills_area() {
         let a = area(10, 20, 800, 600);
-        assert_eq!(compute_tiling(&[7], a, 620, 8, 0.55), vec![(7, a)]);
+        assert_eq!(compute_tiling(&[7], a, 8, 0.55), vec![(7, a)]);
     }
 
     #[test]
     fn tiling_three_windows_uses_master_and_even_stack() {
         assert_eq!(
-            compute_tiling(&[1, 2, 3], area(10, 10, 980, 580), 590, 10, 0.55),
+            compute_tiling(&[1, 2, 3], area(10, 10, 980, 580), 10, 0.55),
             vec![
                 (1, area(10, 10, 539, 580)),
                 (2, area(559, 10, 431, 285)),
-                // Ends exactly at the usable bottom (590) minus the gap.
-                (3, area(559, 305, 431, 275)),
+                (3, area(559, 305, 431, 285)),
             ]
         );
     }
 
     #[test]
-    fn last_stack_tile_stops_at_usable_bottom_not_output_bottom() {
-        // 10px panel below the usable area: the stack must end above it.
-        let tiles = compute_tiling(&[1, 2, 3], area(10, 10, 980, 580), 590, 10, 0.55);
-        let last = tiles.last().unwrap().1;
-        assert_eq!(last.y + last.height as i32, 590 - 10);
+    fn stack_ends_level_with_the_master() {
+        // The area is already inset by the gap; subtracting it again left the
+        // stack one gap short. 581 also exercises the rounding remainder.
+        let tiles = compute_tiling(&[1, 2, 3], area(10, 10, 980, 581), 10, 0.55);
+        let bottom = |g: Geometry| g.y + g.height as i32;
+        assert_eq!(bottom(tiles[0].1), 591);
+        assert_eq!(bottom(tiles[2].1), 591);
     }
 
     mod placement {
@@ -380,6 +380,17 @@ mod tests {
                     ),
                 ]
             );
+        }
+
+        #[test]
+        fn minimized_window_leaves_no_hole_in_the_layout() {
+            let mut state = state();
+            let config = Config::default();
+            let (a, b) = (window(&mut state, 0), window(&mut state, 0));
+            state.find_window_mut(a).unwrap().minimized = true;
+            let tiles = compute_all(&state, &config);
+            assert_eq!(tiles.len(), 1);
+            assert_eq!((tiles[0].0, tiles[0].1.width), (b, 1000 - 2 * config.gap));
         }
 
         #[test]
