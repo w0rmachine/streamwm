@@ -172,6 +172,9 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 }
             }
             WindowEvent::Parent { parent } => {
+                if let Some(w) = state.find_window_mut(id) {
+                    w.parent = None;
+                }
                 // A transient (dialog/file picker) set a parent. Record it and
                 // float the child over the parent if the parent is floating, so
                 // dialogs stay grouped with their owner instead of tiling flat.
@@ -483,6 +486,7 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                 // sequence after this event, so no extra request.
                 if let Some(wid) = state.find_window_by_proxy(&window) {
                     focus_window_on_output(&mut state, wid);
+                    state.raise(wid);
                     // Clicking the already focused window takes the keyboard
                     // back from a layer surface.
                     if let Some(seat) = state.seats.iter_mut().find(|s| s.proxy.id() == sid) {
@@ -573,7 +577,11 @@ fn focus_window_on_output(state: &mut State, wid: u32) {
         return;
     }
     state.focused_output = Some(output);
-    state.focus_window(output, wid);
+    // Not `focus_window`: hovering a window must not raise it.
+    if let Some(w) = state.find_window_mut(wid) {
+        w.minimized = false;
+    }
+    state.outputs[output].focused_window = Some(wid);
     state.switch_active_tag(output, tag);
 }
 

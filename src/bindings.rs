@@ -334,6 +334,7 @@ fn run_action(data: &mut AppData, action: &str) {
                         }
                         w.floating = true;
                     }
+                    s.raise(fid);
                 } else {
                     let mut s = data.state.borrow_mut();
                     if let Some(w) = s.find_window_mut(fid) {
@@ -503,6 +504,7 @@ fn start_pointer_op(
 
     // Defer op_start_pointer to the manage sequence (it modifies window
     // management state).
+    data.state.borrow_mut().raise(wid);
     data.pending_op = Some(PointerOp {
         window: wid,
         kind,
@@ -560,6 +562,7 @@ pub fn start_interactive_op(
         }
     };
 
+    data.state.borrow_mut().raise(wid);
     data.pending_op = Some(PointerOp {
         window: wid,
         kind,

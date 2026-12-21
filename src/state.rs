@@ -75,6 +75,8 @@ pub struct Window {
     pub fullscreen: bool,
     /// True if fullscreen request has been sent to River.
     pub fullscreen_applied: bool,
+    /// Stacking stamp among floating windows: higher is closer to the top.
+    pub raised: u64,
     /// Whether the window is minimized (hidden) by a window-initiated request.
     pub minimized: bool,
     /// Last applied decoration mode (`Some(true)` = SSD, `Some(false)` = CSD).
@@ -112,6 +114,7 @@ impl Window {
             max_height: 0,
             fullscreen: false,
             fullscreen_applied: false,
+            raised: 0,
             minimized: false,
             ssd_applied: None,
             caps_set: false,
@@ -292,6 +295,8 @@ pub struct State {
     pub tags: Vec<Tag>,
     /// The output index that currently has seat focus.
     pub focused_output: Option<usize>,
+    /// Last [`Window::raised`] stamp handed out.
+    pub raise_seq: u64,
     /// Tag shown on the last output when it was removed, shown again on the
     /// next output to appear.
     pub restore_tag: Option<usize>,
@@ -314,6 +319,7 @@ impl State {
                 .map(|_| Tag::unassigned(default_master_fraction))
                 .collect(),
             focused_output: None,
+            raise_seq: 0,
             restore_tag: None,
             default_master_fraction,
             resize_mode: false,
@@ -719,7 +725,33 @@ impl State {
         self.mark_dirty();
     }
 
-    /// Focus `id` on `output_idx`, restoring it if it was minimized.
+    /// Put `id` above the other floating windows, with its dialogs above it.
+    pub fn raise(&mut self, id: u32) {
+        self.raise_above(id, self.raise_seq);
+    }
+
+    /// Raise `id` and its children. Windows stamped after `start` were already
+    /// raised by this call, which also ends the walk on a parent loop.
+    fn raise_above(&mut self, id: u32, start: u64) {
+        self.raise_seq += 1;
+        let stamp = self.raise_seq;
+        let Some(w) = self.find_window_mut(id) else {
+            return;
+        };
+        w.raised = stamp;
+        let mut children: Vec<(u64, u32)> = self
+            .windows
+            .iter()
+            .filter(|w| w.parent == Some(id) && w.raised <= start)
+            .map(|w| (w.raised, w.id))
+            .collect();
+        children.sort_unstable();
+        for (_, child) in children {
+            self.raise_above(child, start);
+        }
+    }
+
+    /// Focus `id` on `output_idx`, raising it and restoring it if minimized.
     pub fn focus_window(&mut self, output_idx: usize, id: u32) {
         if let Some(w) = self.find_window_mut(id) {
             w.minimized = false;
@@ -727,6 +759,7 @@ impl State {
         if let Some(o) = self.outputs.get_mut(output_idx) {
             o.focused_window = Some(id);
         }
+        self.raise(id);
     }
 
     /// Focus the next (or previous) window on the active tag of `output_idx`.
@@ -1167,6 +1200,26 @@ mod tests {
 
         seat.layer_focused = false;
         assert!(seat.take_focus_request(Some(2)), "focus returns on close");
+    }
+
+    #[test]
+    fn raising_a_window_keeps_its_dialog_above_it() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let parent = add_window(&mut state, 0);
+        let dialog = add_window(&mut state, 0);
+        let other = add_window(&mut state, 0);
+        state.find_window_mut(dialog).unwrap().parent = Some(parent);
+        for id in [parent, dialog, other] {
+            state.raise(id);
+        }
+        state.focus_window(0, parent);
+        let stamp = |id: u32| state.find_window(id).unwrap().raised;
+        assert!(stamp(other) < stamp(parent) && stamp(parent) < stamp(dialog));
+
+        // A parent loop must not hang.
+        state.find_window_mut(parent).unwrap().parent = Some(dialog);
+        state.raise(parent);
     }
 
     #[test]

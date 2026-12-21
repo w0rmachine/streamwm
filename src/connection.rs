@@ -318,6 +318,7 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                     if let Some(out) = state.outputs.get_mut(output) {
                         out.focused_window = Some(wid);
                     }
+                    state.raise(wid);
                 }
             }
             WmEvent::Output { id } => {

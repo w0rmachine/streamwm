@@ -172,7 +172,7 @@ pub enum Placement {
 
 /// Decide placement for every window, in the order they must be placed:
 /// hidden windows first, then tiled, then floating windows last so floats end
-/// up on top.
+/// up on top, the most recently raised one highest.
 ///
 /// Order is computed here rather than from the protocol's per-window
 /// dimensions events (whose order depends on client round-trips).
@@ -201,6 +201,7 @@ pub fn placements(state: &State, config: &Config) -> Vec<(u32, Placement)> {
             tiled_out.push((w.id, placement));
         }
     }
+    floats.sort_by_key(|(id, _)| state.find_window(*id).map(|w| w.raised));
     hidden.extend(tiled_out);
     hidden.extend(floats);
     hidden
@@ -412,6 +413,23 @@ mod tests {
             // Two 3px borders sit side by side between the windows.
             assert_eq!(a.x + a.width as i32 + 6, b.x);
             assert_eq!(b.x + b.width as i32 + 3, 1000);
+        }
+
+        #[test]
+        fn focusing_a_floating_window_brings_it_to_the_top() {
+            let mut state = state();
+            let (a, b) = (window(&mut state, 0), window(&mut state, 0));
+            for w in &mut state.windows {
+                w.floating = true;
+            }
+            for (focus, expected) in [(a, [b, a]), (b, [a, b])] {
+                state.focus_window(0, focus);
+                let order: Vec<u32> = placements(&state, &Config::default())
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(order, expected);
+            }
         }
 
         #[test]
