@@ -19,7 +19,8 @@ decorations.
 - **Resize mode** (`Mod+r`): adjust the master/stack split with the arrow keys
   (`←`/`→`, or `h`/`l`), `Escape` to leave.
 - **Floating windows** (toggle with `Mod+Shift+v`): drag with `Mod`+left-button,
-  resize with `Mod`+right-button.
+  resize with `Mod`+right-button. Clicking or focusing one raises it; dropping
+  it on another output moves it to the tag shown there.
 - **Minimized windows** give up their tile and focus; `Mod+j`/`Mod+k` (or the
   socket's `focus_window`) brings them back.
 - **Lid-switch / clamshell** handling via logind's `LidClosed` signal (D-Bus) and kernel display hotplug events, switching kanshi
@@ -74,6 +75,8 @@ floating_app_ids = [
   "google-meet",
 ]
 ```
+
+Entries in `[[bindings]]` replace a default binding on the same keys.
 
 The master/stack split and resize-step are also configurable:
 
