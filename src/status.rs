@@ -181,9 +181,27 @@ pub enum Command {
     Refresh,
 }
 
-/// Request for an on-demand snapshot: the socket thread sends the response
-/// channel and the WM thread answers from the current state.
-pub type StatusRequest = mpsc::SyncSender<StatusSnapshot>;
+/// Request for an on-demand snapshot, answered by the WM thread from the
+/// current state.
+pub struct StatusRequest {
+    reply: mpsc::SyncSender<StatusSnapshot>,
+    /// Pending-snapshot cell of the subscriber asking, if it is one.
+    pending: Option<Arc<Mutex<Option<String>>>>,
+}
+
+impl StatusRequest {
+    /// Send `snap`, first dropping what was published to the subscriber before
+    /// it. Publishing happens on this same thread, so everything dropped is
+    /// older than `snap` and everything published later is kept.
+    fn answer(self, snap: StatusSnapshot) {
+        if let Some(pending) = &self.pending {
+            if let Ok(mut slot) = pending.lock() {
+                *slot = None;
+            }
+        }
+        let _ = self.reply.send(snap);
+    }
+}
 
 /// Constructs a pure data `StatusSnapshot` from current WM state.
 pub fn build_snapshot(state: &State, allow_spawn: bool) -> StatusSnapshot {
@@ -333,9 +351,10 @@ fn socket_path() -> std::path::PathBuf {
 fn request_snapshot(
     status_tx: &mpsc::Sender<StatusRequest>,
     wake: &EventFd,
+    pending: Option<Arc<Mutex<Option<String>>>>,
 ) -> Option<StatusSnapshot> {
-    let (resp_tx, resp_rx) = mpsc::sync_channel::<StatusSnapshot>(1);
-    if status_tx.send(resp_tx).is_err() {
+    let (reply, resp_rx) = mpsc::sync_channel::<StatusSnapshot>(1);
+    if status_tx.send(StatusRequest { reply, pending }).is_err() {
         return None;
     }
     // Poke the main loop so it drains the request channel promptly.
@@ -374,7 +393,7 @@ fn handle_client(
 
         // `get_status` is the only non-JSON command (bare word).
         if line == "get_status" {
-            match request_snapshot(&status_tx, &wake) {
+            match request_snapshot(&status_tx, &wake, None) {
                 Some(snap) => {
                     let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
                     let _ = writeln!(writer, "{json}");
@@ -442,19 +461,13 @@ fn stream_snapshots(
 
     // Send the current snapshot first so the client renders immediately rather
     // than waiting for the next state change.
-    let Some(initial) = request_snapshot(&status_tx, &wake) else {
+    let Some(initial) = request_snapshot(&status_tx, &wake, Some(latest.clone())) else {
         subscribers.lock().unwrap().unregister(id);
         log::info!("status subscriber {id} disconnected before first snapshot");
         return;
     };
-    // The request is answered by the WM thread, which may have published a
-    // snapshot before it built this one. Discard such a pre-`initial` value and
-    // its wake token: it is older than `initial`, so writing it afterwards
-    // would regress the client to stale data until the next publish.
-    if let Ok(mut slot) = latest.lock() {
-        *slot = None;
-    }
-    while wake_rx.try_recv().is_ok() {}
+    // Anything in `latest` now was published after `initial` (see
+    // `StatusRequest::answer`), so the loop below delivers it.
     if let Ok(json) = serde_json::to_string(&initial) {
         if writeln!(writer, "{json}")
             .and_then(|_| writer.flush())
@@ -644,7 +657,7 @@ pub fn service_status_requests(
             let state = data.state.borrow();
             build_snapshot(&state, data.config.allow_spawn)
         };
-        let _ = resp.send(snap);
+        resp.answer(snap);
     }
 }
 
@@ -900,7 +913,7 @@ mod tests {
         // Stand in for the WM thread: answer every on-demand snapshot request.
         thread::spawn(move || {
             while let Ok(resp) = status_rx.recv() {
-                let _ = resp.send(StatusSnapshot {
+                resp.answer(StatusSnapshot {
                     focused_output: Some("DP-1".into()),
                     resize_mode: false,
                     outputs: vec![],
@@ -965,6 +978,25 @@ mod tests {
     }
 
     #[test]
+    fn answering_a_subscriber_drops_only_older_snapshots() {
+        let mut subs = Subscribers::default();
+        let (_id, latest, _wake) = subs.register();
+        let (reply, replies) = mpsc::sync_channel(1);
+        subs.publish("old");
+        StatusRequest {
+            reply,
+            pending: Some(latest.clone()),
+        }
+        .answer(StatusSnapshot::default());
+        assert_eq!(*latest.lock().unwrap(), None);
+
+        // Published before the client thread got to read the answer.
+        subs.publish("new");
+        assert!(replies.recv().is_ok());
+        assert_eq!(latest.lock().unwrap().as_deref(), Some("new"));
+    }
+
+    #[test]
     fn subscribe_discards_snapshot_published_before_initial() {
         // A publish that lands between registering and the on-demand initial
         // snapshot being answered is older than the initial, so it must not be
@@ -988,7 +1020,7 @@ mod tests {
                 if let Ok(mut subs) = subs_for_wm.lock() {
                     subs.publish(r#"{"focused_output":"STALE"}"#);
                 }
-                let _ = resp.send(StatusSnapshot {
+                resp.answer(StatusSnapshot {
                     focused_output: Some("FRESH".into()),
                     resize_mode: false,
                     outputs: vec![],
