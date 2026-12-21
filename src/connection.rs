@@ -156,6 +156,16 @@ pub fn run(config: &Config) -> Result<(), String> {
 
     bind_globals(&globals, &qh, &mut data)?;
 
+    // River answers the bind with `unavailable` when another WM is running.
+    // Find out before the status socket is created: that replaces the socket
+    // file, which belongs to the running instance.
+    event_queue
+        .roundtrip(&mut data)
+        .map_err(|e| format!("roundtrip: {e}"))?;
+    if data.quit {
+        return Ok(());
+    }
+
     // Start the status/control socket server. The wake eventfd is signalled
     // by the socket thread when a command arrives; the main loop polls it
     // alongside the Wayland and SIGCHLD fds.
