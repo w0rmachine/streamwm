@@ -545,6 +545,7 @@ fn parse_command_value(cmd: &serde_json::Value) -> Option<Command> {
 
 /// Apply a control command received over the socket to the running WM.
 pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
+    let before = data.state.borrow().active_output();
     match cmd {
         Command::FocusTag(tag, output) => {
             let mut s = data.state.borrow_mut();
@@ -557,6 +558,8 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
             if let Some(o) = o.filter(|o| (tag as usize) < s.tags.len() && *o < s.outputs.len()) {
                 s.focus_tag(o, tag as usize);
             }
+            drop(s);
+            data.warp_if_output_changed(before);
         }
         Command::SendToTag(tag) => {
             let mut s = data.state.borrow_mut();
@@ -570,6 +573,8 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
                 s.focused_output = Some(idx);
                 s.mark_dirty();
             }
+            drop(s);
+            data.warp_if_output_changed(before);
         }
         Command::FocusWindow(app_id, title) => {
             // Focus a specific window (e.g. selected in the quickshell window
@@ -600,6 +605,8 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
                     s.mark_dirty();
                 }
             }
+            drop(s);
+            data.warp_if_output_changed(before);
         }
         Command::Spawn(cmd_str) => {
             if data.config.allow_spawn {
@@ -745,7 +752,7 @@ mod tests {
     fn unchanged_snapshot_is_sent_once_until_a_client_joins() {
         let mut subs = Subscribers::default();
         let (_a, latest, _wa) = subs.register();
-        let mut sent = |subs: &mut Subscribers, json: &str| {
+        let sent = |subs: &mut Subscribers, json: &str| {
             subs.publish_if_changed(json.into());
             latest.lock().unwrap().take().is_some()
         };
@@ -865,6 +872,28 @@ mod tests {
 
         flush_pending(&mut data);
         assert!(!state.borrow().pending_apply, "requested exactly once");
+    }
+
+    #[test]
+    fn focusing_another_output_takes_the_pointer_along() {
+        // Otherwise focus-follows-mouse snaps back to the pointer's output.
+        use crate::test_util::{add_window, app, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        state.outputs[1].name = Some("DP-1".into());
+        let id = add_window(&mut state, 1);
+        state.find_window_mut(id).unwrap().app_id = Some("foot".into());
+        let mut data = app(state);
+        for cmd in [
+            Command::FocusTag(1, None),
+            Command::FocusOutput("DP-1".into()),
+            Command::FocusWindow("foot".into(), None),
+        ] {
+            data.state.borrow_mut().focused_output = Some(0);
+            apply_command(&mut data, cmd.clone());
+            assert_eq!(data.pending_pointer_warp.take(), Some(1), "{cmd:?}");
+            apply_command(&mut data, cmd.clone());
+            assert_eq!(data.pending_pointer_warp, None, "already there: {cmd:?}");
+        }
     }
 
     #[test]

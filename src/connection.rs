@@ -137,6 +137,15 @@ impl AppData {
             pending_pointer_warp: None,
         }
     }
+
+    /// Queue a pointer warp if focus left output `before`, so that
+    /// focus-follows-mouse does not snap it back to the pointer's output.
+    pub fn warp_if_output_changed(&mut self, before: Option<usize>) {
+        let now = self.state.borrow().active_output();
+        if now != before {
+            self.pending_pointer_warp = now;
+        }
+    }
 }
 
 /// Connects to the Wayland display socket, initializes River protocol globals, starts the socket server,

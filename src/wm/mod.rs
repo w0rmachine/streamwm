@@ -244,9 +244,7 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
     // to the output the pointer is still on.
     if let Some(target) = data.pending_pointer_warp.take() {
         let state = data.state.borrow();
-        if let Some(output) = state.outputs.get(target) {
-            let cx = output.x + output.width as i32 / 2;
-            let cy = output.y + output.height as i32 / 2;
+        if let Some((cx, cy)) = warp_point(&state, &geometries, target) {
             for seat in state.seats.iter() {
                 seat.proxy.pointer_warp(cx, cy);
             }
@@ -255,6 +253,27 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
 
     wm.manage_finish();
     log::debug!("manage_start finished in {:?}", started.elapsed());
+}
+
+/// Where to put the pointer when focus moves to output `idx`: on its focused
+/// window, since entering any other window would focus that one instead.
+fn warp_point(
+    state: &crate::state::State,
+    tiles: &[(u32, layout::Geometry)],
+    idx: usize,
+) -> Option<(i32, i32)> {
+    let output = state.outputs.get(idx)?;
+    let focused = output.focused_window.and_then(|id| state.find_window(id));
+    let (x, y, width, height) = match focused {
+        Some(w) if w.fullscreen => (output.x, output.y, output.width, output.height),
+        Some(w) if w.floating => (w.float_x, w.float_y, w.float_w, w.float_h),
+        Some(w) => tiles
+            .iter()
+            .find(|(id, _)| *id == w.id)
+            .map(|(_, g)| (g.x, g.y, g.width, g.height))?,
+        None => (output.x, output.y, output.width, output.height),
+    };
+    Some((x + width as i32 / 2, y + height as i32 / 2))
 }
 
 /// Clamp proposed dimensions to the app's preferred min/max (`dimensions_hint`
@@ -328,6 +347,21 @@ pub fn on_render_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_warps_onto_the_focused_window() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        let config = crate::config::Config::default();
+        let point =
+            |s: &crate::state::State| warp_point(s, &layout::compute_all(s, &config), 1).unwrap();
+        assert_eq!(point(&state), (1500, 300), "empty output: its centre");
+
+        add_window(&mut state, 1);
+        let stack = add_window(&mut state, 1);
+        state.focus_window(1, stack);
+        assert!(point(&state).0 > 1550, "in the stack, not on the master");
+    }
 
     #[test]
     fn a_manage_pass_consumes_the_pending_request() {

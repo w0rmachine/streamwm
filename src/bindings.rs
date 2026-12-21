@@ -275,18 +275,11 @@ fn run_action(data: &mut AppData, action: &str) {
             if let Some(tag) = arg.and_then(|t| t.parse::<usize>().ok()) {
                 // If this tag lives on a different output, focusing it moves
                 // focus (and the pointer) to that output.
-                let target = {
-                    let s = data.state.borrow();
-                    s.active_output()
-                        .and_then(|o| s.tag_owner(tag).filter(|&owner| owner != o))
-                };
-                {
-                    let mut s = data.state.borrow_mut();
-                    if let Some(o) = s.active_output() {
-                        s.focus_tag(o, tag);
-                    }
+                let before = data.state.borrow().active_output();
+                if let Some(o) = before {
+                    data.state.borrow_mut().focus_tag(o, tag);
                 }
-                data.pending_pointer_warp = target;
+                data.warp_if_output_changed(before);
             }
         }
         "send_to_tag" => {
