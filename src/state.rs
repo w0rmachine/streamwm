@@ -624,8 +624,39 @@ impl State {
         if self.tags[tag].output.is_none() {
             self.tags[tag].output = Some(output_idx);
         }
+        let target = self.tag_owner(tag).unwrap_or(output_idx);
+        let from = output_area(&self.outputs[output_idx]);
+        let to = self.outputs.get(target).map(output_area).unwrap_or(from);
+        let shown = self
+            .outputs
+            .get(target)
+            .is_some_and(|o| o.active_tag == tag);
         if let Some(w) = self.find_window_mut(fid) {
             w.tag = tag;
+            if target != output_idx {
+                // Float coordinates are global: keep the offset within the
+                // output, or the window stays drawn on the one it left.
+                let (x, y) = clamp_rect_to_area(
+                    w.float_x - from.0 + to.0,
+                    w.float_y - from.1 + to.1,
+                    w.float_w,
+                    w.float_h,
+                    to.0,
+                    to.1,
+                    to.2,
+                    to.3,
+                );
+                w.float_x = x;
+                w.float_y = y;
+                // Fullscreen is bound to an output: request it again there.
+                w.fullscreen_applied &= !w.fullscreen;
+            }
+            if !shown && w.fullscreen {
+                // Hidden tags hold no fullscreen windows. `applied` stays set
+                // so the manage pass sends the exit.
+                w.fullscreen = false;
+                w.fullscreen_applied = true;
+            }
         }
         self.refocus_output(output_idx);
         self.mark_dirty();
@@ -920,6 +951,40 @@ mod tests {
         assert!(!state.window_is_visible(state.find_window(wid).unwrap()));
         assert_eq!(state.find_window(wid).unwrap().tag, 2);
         assert_eq!(state.tag_owner(2), Some(0));
+    }
+
+    #[test]
+    fn sending_to_another_output_moves_floats_and_fullscreen() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        let id = add_window(&mut state, 0);
+        state.outputs[0].focused_window = Some(id);
+        let w = state.find_window_mut(id).unwrap();
+        w.floating = true;
+        (w.float_x, w.float_y) = (100, 50);
+        w.fullscreen = true;
+        w.fullscreen_applied = true;
+
+        // Tag 1 is shown on output 1, whose origin is x=1000.
+        state.send_focused_to_tag(0, 1);
+        let w = state.find_window(id).unwrap();
+        assert_eq!((w.float_x, w.float_y), (1100, 50));
+        assert!(w.fullscreen && !w.fullscreen_applied, "requested again");
+    }
+
+    #[test]
+    fn sending_to_a_hidden_tag_exits_fullscreen() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        let id = add_window(&mut state, 0);
+        state.outputs[0].focused_window = Some(id);
+        let w = state.find_window_mut(id).unwrap();
+        w.fullscreen = true;
+        w.fullscreen_applied = true;
+
+        state.send_focused_to_tag(0, 3);
+        let w = state.find_window(id).unwrap();
+        assert!(!w.fullscreen && w.fullscreen_applied, "exit is sent");
     }
 
     #[test]
