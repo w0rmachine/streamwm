@@ -762,6 +762,35 @@ impl State {
         }
     }
 
+    /// After a drag, hand a floating window to the output its centre is on: it
+    /// joins the tag shown there. Otherwise it would vanish when its old output
+    /// switches tags.
+    pub fn drop_float(&mut self, id: u32) {
+        let Some(w) = self.find_window(id).filter(|w| w.floating && !w.fullscreen) else {
+            return;
+        };
+        let cx = w.float_x + w.float_w as i32 / 2;
+        let cy = w.float_y + w.float_h as i32 / 2;
+        let from = self.tag_owner(w.tag);
+        let Some(target) = self.outputs.iter().position(|o| {
+            (o.x..o.x + o.width as i32).contains(&cx) && (o.y..o.y + o.height as i32).contains(&cy)
+        }) else {
+            return;
+        };
+        let tag = self.outputs[target].active_tag;
+        if from == Some(target) || self.tag_owner(tag) != Some(target) {
+            return;
+        }
+        if let Some(w) = self.find_window_mut(id) {
+            w.tag = tag;
+        }
+        self.focused_output = Some(target);
+        self.focus_window(target, id);
+        if let Some(from) = from {
+            self.refocus_output(from);
+        }
+    }
+
     /// Float `id` because of a rule, letting it pick its size: the manage pass
     /// proposes none, and [`State::settle_auto_float`] places the answer.
     pub fn auto_float(&mut self, id: u32) {
@@ -1390,6 +1419,30 @@ mod tests {
         let w = state.find_window(late).unwrap();
         assert_eq!(w.tag, 0);
         assert!(w.float_x < 1000);
+    }
+
+    #[test]
+    fn dropping_a_float_on_another_output_moves_it_to_the_tag_there() {
+        use crate::test_util::{add_window, state_with_outputs};
+        let mut state = state_with_outputs(2);
+        state.focus_tag(1, 6);
+        let id = add_window(&mut state, 0);
+        state.outputs[0].focused_window = Some(id);
+        let w = state.find_window_mut(id).unwrap();
+        w.floating = true;
+
+        // 400 wide: at x=700 the centre (900) is still on output 0.
+        w.float_x = 700;
+        state.drop_float(id);
+        assert_eq!(state.find_window(id).unwrap().tag, 0);
+
+        state.find_window_mut(id).unwrap().float_x = 900;
+        state.drop_float(id);
+        let w = state.find_window(id).unwrap();
+        assert_eq!((w.tag, w.float_x), (6, 900));
+        assert_eq!(state.focused_output, Some(1));
+        assert_eq!(state.outputs[1].focused_window, Some(id));
+        assert_eq!(state.outputs[0].focused_window, None);
     }
 
     #[test]

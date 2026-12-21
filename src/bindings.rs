@@ -705,6 +705,9 @@ pub fn process_pointer_ops(data: &mut AppData) {
         data.op_end_requested = false;
         if let Some(op) = data.pointer_op.take() {
             op.seat.op_end();
+            if op.kind == OpKind::Move {
+                data.state.borrow_mut().drop_float(op.window);
+            }
             // Back to the default, or the resize/move shape sticks around
             // whenever no client has pointer focus.
             set_seat_cursor(&data.state, &op.seat, Shape::Default);
