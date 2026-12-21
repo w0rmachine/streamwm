@@ -543,6 +543,7 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
             let mut s = data.state.borrow_mut();
             if let Some(idx) = s.find_output_by_name(&name) {
                 s.focused_output = Some(idx);
+                s.mark_dirty();
             }
         }
         Command::FocusWindow(app_id, title) => {
@@ -571,6 +572,7 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
                     s.focused_output = Some(output);
                     s.switch_active_tag(output, tag);
                     s.focus_window(output, wid);
+                    s.mark_dirty();
                 }
             }
         }
@@ -582,13 +584,9 @@ pub fn apply_command(data: &mut crate::connection::AppData, cmd: Command) {
         Command::Quit => {
             data.quit = true;
         }
-        Command::Refresh => {}
+        Command::Refresh => data.state.borrow_mut().mark_dirty(),
     }
-
-    // Trigger a manage sequence so the changes take effect.
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
-    }
+    // The event loop turns the dirty mark into one manage sequence.
 }
 
 /// Push the current state to any `subscribe` clients.

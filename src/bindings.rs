@@ -223,11 +223,9 @@ fn run_action(data: &mut AppData, action: &str) {
         None => (action, None),
     };
 
-    // Whether this action changed window management state and needs a manage
-    // sequence. Protocol requests (close/fullscreen/focus/propose_dimensions)
-    // may only be made inside a manage sequence, so we defer them to
-    // on_manage_start and request one here via manage_dirty.
-    let mut needs_manage = false;
+    // Protocol requests (close/fullscreen/focus/propose_dimensions) may only be
+    // made inside a manage sequence, so they are deferred to on_manage_start.
+    // River starts one after every binding press; no manage_dirty is needed.
 
     match name {
         "spawn_terminal" => crate::wm::spawn::spawn(&data.config.terminal),
@@ -248,15 +246,12 @@ fn run_action(data: &mut AppData, action: &str) {
             };
             if let Some(fid) = fid {
                 data.pending_close.push(fid);
-                needs_manage = true;
             }
         }
         "focus_next" | "focus_prev" => {
             let mut s = data.state.borrow_mut();
             if let Some(o) = s.active_output() {
-                if s.cycle_focus(o, name == "focus_next") {
-                    needs_manage = true;
-                }
+                s.cycle_focus(o, name == "focus_next");
             }
         }
         "focus_tag" => {
@@ -272,7 +267,6 @@ fn run_action(data: &mut AppData, action: &str) {
                     let mut s = data.state.borrow_mut();
                     if let Some(o) = s.active_output() {
                         s.focus_tag(o, tag);
-                        needs_manage = true;
                     }
                 }
                 data.pending_pointer_warp = target;
@@ -283,7 +277,6 @@ fn run_action(data: &mut AppData, action: &str) {
                 let mut s = data.state.borrow_mut();
                 if let Some(o) = s.active_output() {
                     s.send_focused_to_tag(o, tag);
-                    needs_manage = true;
                 }
             }
         }
@@ -295,7 +288,6 @@ fn run_action(data: &mut AppData, action: &str) {
                 if let Some(fid) = s.outputs[o].focused_window {
                     if let Some(w) = s.find_window_mut(fid) {
                         w.fullscreen = !w.fullscreen;
-                        needs_manage = true;
                     }
                 }
             }
@@ -338,7 +330,6 @@ fn run_action(data: &mut AppData, action: &str) {
                         w.floating = false;
                     }
                 }
-                needs_manage = true;
             }
         }
         "focus_next_output" | "focus_prev_output" => {
@@ -364,7 +355,6 @@ fn run_action(data: &mut AppData, action: &str) {
             };
             if let Some(next) = next {
                 data.pending_pointer_warp = Some(next);
-                needs_manage = true;
             }
         }
         "cycle_layout" => {
@@ -378,14 +368,12 @@ fn run_action(data: &mut AppData, action: &str) {
             let on = data.state.borrow_mut().toggle_resize_mode();
             // Re-enable/disable the resize-mode-only keybindings
             // (h/l/arrows/Escape) via a manage sequence.
-            needs_manage = true;
             log::debug!("resize mode {}", if on { "on" } else { "off" });
         }
         "exit_resize_mode" => {
             data.state.borrow_mut().resize_mode = false;
             // Disable the resize-mode-only keybindings so the plain keys are
             // delivered to focused surfaces again.
-            needs_manage = true;
             log::debug!("resize mode off");
         }
         "resize_step_left" | "resize_step_right" => {
@@ -408,19 +396,12 @@ fn run_action(data: &mut AppData, action: &str) {
                     s.clear_fullscreen_on_tag(active_tag);
                 }
             }
-            needs_manage = true;
         }
         "quit" => {
             data.quit = true;
         }
         _ => {
             log::debug!("unhandled action: {name}");
-        }
-    }
-
-    if needs_manage {
-        if let Some(wm) = &data.wm {
-            wm.manage_dirty();
         }
     }
 }
@@ -522,9 +503,6 @@ fn start_pointer_op(
         edges,
         seat,
     });
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
-    }
 }
 
 /// Start an interactive move/resize requested by a window itself (e.g. a
@@ -582,9 +560,6 @@ pub fn start_interactive_op(
         edges,
         seat,
     });
-    if let Some(wm) = &data.wm {
-        wm.manage_dirty();
-    }
 }
 
 /// Smallest side an interactive resize can give a floating window.
@@ -661,9 +636,6 @@ pub fn end_pointer_op(data: &mut AppData) {
     // state).
     if data.pointer_op.is_some() || data.pending_op.is_some() {
         data.op_end_requested = true;
-        if let Some(wm) = &data.wm {
-            wm.manage_dirty();
-        }
     }
 }
 

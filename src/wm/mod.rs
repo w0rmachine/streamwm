@@ -17,6 +17,9 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
     let started = std::time::Instant::now();
     log::trace!("manage_start");
 
+    // This pass applies everything changed so far, so no further one is needed.
+    data.state.borrow_mut().pending_apply = false;
+
     // Process queued interactive pointer operations (op_start_pointer /
     // op_end) which must be issued inside a manage sequence.
     crate::bindings::process_pointer_ops(data);
@@ -327,6 +330,17 @@ pub fn on_render_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manage_pass_consumes_the_pending_request() {
+        use crate::test_util::{app, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        state.focus_tag(0, 2);
+        assert!(state.pending_apply);
+        let mut data = app(state);
+        on_manage_start(&mut data, &null_proxy());
+        assert!(!data.state.borrow().pending_apply, "no second pass");
+    }
 
     #[test]
     fn fullscreen_ends_when_its_output_is_removed() {

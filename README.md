@@ -20,6 +20,8 @@ decorations.
   (`←`/`→`, or `h`/`l`), `Escape` to leave.
 - **Floating windows** (toggle with `Mod+v`): drag with `Mod`+left-button,
   resize with `Mod`+right-button.
+- **Minimized windows** give up their tile and focus; `Mod+j`/`Mod+k` (or the
+  socket's `focus_window`) brings them back.
 - **Lid-switch / clamshell** handling via logind's `LidClosed` signal (D-Bus) and DRM topology polling, switching kanshi
   profiles on open/close and recovering the internal panel after undocking.
 - **Status/control** over a JSON Unix socket
