@@ -407,7 +407,7 @@ impl State {
             let shown = self.restore_tag.take();
             shown.or(occupied.into_iter().min()).or(Some(0))
         } else {
-            self.tags.iter().position(|t| t.output.is_none())
+            self.claimable_tag()
         };
         if let Some(tag) = tag {
             self.tags[tag].output = Some(output_idx);
@@ -416,6 +416,23 @@ impl State {
             }
         }
         self.normalize_outputs();
+    }
+
+    /// The tag an output without any tag may take: the first unassigned one,
+    /// else the last tag that is empty and not shown on its output. `None` when
+    /// every tag holds windows or is on screen.
+    fn claimable_tag(&self) -> Option<usize> {
+        let spare = |tag: &usize| {
+            let shown = self
+                .tag_owner(*tag)
+                .and_then(|o| self.outputs.get(o))
+                .is_some_and(|o| o.active_tag == *tag);
+            !shown && self.windows.iter().all(|w| w.tag != *tag)
+        };
+        self.tags
+            .iter()
+            .position(|t| t.output.is_none())
+            .or_else(|| (0..self.tags.len()).rev().find(spare))
     }
 
     /// Remove an output and migrate its tags to the first remaining output.
@@ -482,7 +499,7 @@ impl State {
             if self.tag_owner(self.outputs[output_idx].active_tag) != Some(output_idx) {
                 if let Some(tag) = self.best_tag_for_output(output_idx) {
                     self.outputs[output_idx].active_tag = tag;
-                } else if let Some(tag) = self.tags.iter().position(|t| t.output.is_none()) {
+                } else if let Some(tag) = self.claimable_tag() {
                     self.tags[tag].output = Some(output_idx);
                     self.outputs[output_idx].active_tag = tag;
                 }
@@ -1025,6 +1042,24 @@ mod tests {
         assert_eq!(state.tag_owner(5), Some(0));
         assert_eq!(state.outputs[1].active_tag, 0, "second gets a free tag");
         assert_eq!(state.tag_owner(0), Some(1));
+    }
+
+    #[test]
+    fn a_new_output_takes_an_empty_hidden_tag_when_none_are_free() {
+        use crate::test_util::{add_window, null_proxy, state_with_outputs};
+        let mut state = state_with_outputs(1);
+        for tag in 0..NUM_TAGS {
+            state.focus_tag(0, tag);
+        }
+        // Tag 8 is shown and tag 7 holds a window, so tag 6 is the spare one.
+        add_window(&mut state, 7);
+        state.outputs.push(Output::new(null_proxy()));
+        state.assign_initial_tag(1);
+
+        assert_eq!(state.outputs[1].active_tag, 6);
+        assert_eq!(state.tag_owner(6), Some(1));
+        assert_eq!(state.outputs[0].active_tag, 8);
+        assert_eq!(state.tag_owner(7), Some(0));
     }
 
     #[test]
