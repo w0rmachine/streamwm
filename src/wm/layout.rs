@@ -83,6 +83,20 @@ fn compute_output(state: &State, output_idx: usize, config: &Config) -> Vec<(u32
         gap,
         master_fraction,
     )
+    .into_iter()
+    .map(|(id, cell)| (id, inset(cell, config.border_width)))
+    .collect()
+}
+
+/// Window content box inside a tile. River draws borders outside the content,
+/// so without this they cover the gap, or the neighbour when there is none.
+fn inset(cell: Geometry, border: u32) -> Geometry {
+    Geometry {
+        x: cell.x + border as i32,
+        y: cell.y + border as i32,
+        width: cell.width.saturating_sub(border * 2),
+        height: cell.height.saturating_sub(border * 2),
+    }
 }
 
 fn compute_tiling(
@@ -383,6 +397,24 @@ mod tests {
         }
 
         #[test]
+        fn borders_fit_inside_the_output_and_do_not_overlap() {
+            let mut state = state();
+            let config = Config {
+                gap: 0,
+                border_width: 3,
+                ..Config::default()
+            };
+            window(&mut state, 0);
+            window(&mut state, 0);
+            let tiles = compute_all(&state, &config);
+            let (a, b) = (tiles[0].1, tiles[1].1);
+            assert_eq!((a.x, a.y, a.height), (3, 3, 594));
+            // Two 3px borders sit side by side between the windows.
+            assert_eq!(a.x + a.width as i32 + 6, b.x);
+            assert_eq!(b.x + b.width as i32 + 3, 1000);
+        }
+
+        #[test]
         fn minimized_window_leaves_no_hole_in_the_layout() {
             let mut state = state();
             let config = Config::default();
@@ -390,7 +422,10 @@ mod tests {
             state.find_window_mut(a).unwrap().minimized = true;
             let tiles = compute_all(&state, &config);
             assert_eq!(tiles.len(), 1);
-            assert_eq!((tiles[0].0, tiles[0].1.width), (b, 1000 - 2 * config.gap));
+            assert_eq!(
+                (tiles[0].0, tiles[0].1.width),
+                (b, 1000 - 2 * (config.gap + config.border_width))
+            );
         }
 
         #[test]
