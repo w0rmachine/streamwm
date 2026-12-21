@@ -69,13 +69,11 @@ pub fn on_manage_start(data: &mut AppData, wm: &RiverWindowManagerV1) {
         for (w, target) in state.windows.iter_mut().zip(targets) {
             if !w.caps_set {
                 // Advertise the capabilities CSD apps check before drawing their
-                // header-bar buttons. Maximize requests are still ignored (a
-                // tiling WM has no distinct maximized state).
+                // header-bar buttons. Maximize is left out: a tiling WM has no
+                // distinct maximized state, so the button would do nothing.
                 use crate::protocols::wm::river_window_v1::Capabilities;
-                let caps = Capabilities::Fullscreen
-                    | Capabilities::Maximize
-                    | Capabilities::Minimize
-                    | Capabilities::WindowMenu;
+                let caps =
+                    Capabilities::Fullscreen | Capabilities::Minimize | Capabilities::WindowMenu;
                 w.proxy.set_capabilities(caps);
                 w.caps_set = true;
             }

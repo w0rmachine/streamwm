@@ -79,10 +79,10 @@ binding, only fallback names like `output-0` exist.
 
 `Config.use_ssd` maps to river `use_ssd`/`use_csd` during manage sequences.
 river ignores `use_ssd` for clients that only support CSD, which is compliant
-with the protocol. `set_capabilities` advertises fullscreen, maximize, minimize
+with the protocol. `set_capabilities` advertises fullscreen, minimize
 and window menu (the `xdg_toplevel`/`xdg-decoration` capabilities toolkits such
 as GTK, Libadwaita and Qt check before drawing their header bar buttons);
-`maximize_requested` itself is still ignored.
+maximize is not advertised because `maximize_requested` is ignored.
 
 ## Cursor policy
 
